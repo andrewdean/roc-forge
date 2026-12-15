@@ -1,0 +1,628 @@
+//! Instant Roc 0.1.0 scripting (`roc-forge run`, `roc-forge repl`, `roc-forge test --engine=eval`).
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{self, BufRead as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use roc_forge_eval::{Evaluator, ModuleLoader, ReplSession, run_script_main};
+use roc_forge_hir::{Int64Mode, ProjectConfig};
+use roc_forge_script::{
+    CapabilityProfile, EvalBudget, HostRegistry, ScriptContext, ScriptError, ScriptPipeline,
+    ScriptValue, sha256_hex,
+};
+use roc_forge_wasm::{WasmCompileMode, WasmScriptEngine, compile_wasm};
+
+/// Execution engine selected for `roc-forge run` / `roc-forge test`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptEngine {
+    /// Instant in-process HIR interpreter (`< 5 ms` startup, zero compilation).
+    #[default]
+    Eval,
+    /// Sandboxed WebAssembly engine (Wasmtime with fuel & memory caps).
+    Wasm,
+    /// Native Rust transpilation via `cargo run` / `cargo test`.
+    Rs,
+}
+
+impl FromStr for ScriptEngine {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "eval" | "interp" | "interpreter" => Ok(Self::Eval),
+            "wasm" | "wasmtime" => Ok(Self::Wasm),
+            "rs" | "rust" | "native" => Ok(Self::Rs),
+            other => Err(format!(
+                "unknown --engine `{other}` (expected `eval`, `wasm`, or `rs`)"
+            )),
+        }
+    }
+}
+
+/// Filesystem-backed `ModuleLoader` resolving sibling `.roc` imports from a root directory.
+pub struct FsModuleLoader {
+    roots: Vec<PathBuf>,
+}
+
+impl FsModuleLoader {
+    pub fn new(base_dir: &Path, include_dirs: &[String]) -> Self {
+        let mut roots = vec![base_dir.to_path_buf()];
+        for inc in include_dirs {
+            let candidate = base_dir.join(inc);
+            if candidate.is_dir() {
+                roots.push(candidate);
+            }
+        }
+        Self { roots }
+    }
+}
+
+impl ModuleLoader for FsModuleLoader {
+    fn load_source(&self, import_path: &str) -> Result<String, ScriptError> {
+        let rel = format!("{}.roc", import_path.replace('.', "/"));
+        for root in &self.roots {
+            let candidate = root.join(&rel);
+            if candidate.is_file() {
+                return fs::read_to_string(&candidate).map_err(|err| ScriptError::HostError {
+                    module: "Loader".to_owned(),
+                    function: "load_source".to_owned(),
+                    message: format!("failed to read `{}`: {err}", candidate.display()),
+                });
+            }
+        }
+        Err(ScriptError::UndefinedSymbol {
+            name: format!("module `{import_path}` (searched {})", self.roots.len()),
+        })
+    }
+}
+
+/// Builds the built-in CLI scripting host (`Term`, `Args`, `Env`, `Fs`, `Path`, `Hash`).
+pub fn build_cli_host(run_args: Vec<String>) -> HostRegistry {
+    let mut reg = HostRegistry::empty();
+
+    // Term.*
+    reg.register("Term", "println", |_ctx, args| {
+        let line = args.first().map_or(String::new(), script_val_display);
+        println!("{line}");
+        Ok(ScriptValue::Unit)
+    });
+    reg.register("Term", "print", |_ctx, args| {
+        let text = args.first().map_or(String::new(), script_val_display);
+        print!("{text}");
+        let _ = io::stdout().flush();
+        Ok(ScriptValue::Unit)
+    });
+    reg.register("Term", "eprintln", |_ctx, args| {
+        let line = args.first().map_or(String::new(), script_val_display);
+        eprintln!("{line}");
+        Ok(ScriptValue::Unit)
+    });
+    reg.register("Term", "is_tty", |_ctx, _args| {
+        Ok(ScriptValue::Bool(io::IsTerminal::is_terminal(&io::stdout())))
+    });
+
+    // Args.*
+    let argv_for_all = run_args.clone();
+    reg.register("Args", "all", move |_ctx, _args| {
+        Ok(ScriptValue::list(
+            argv_for_all
+                .iter()
+                .map(|a| ScriptValue::str(a.clone()))
+                .collect(),
+        ))
+    });
+    reg.register("Args", "parse", move |_ctx, args| {
+        let raw_argv: Vec<String> = match args.first() {
+            Some(ScriptValue::List(items)) => items.iter().map(script_val_display).collect(),
+            _ => run_args.clone(),
+        };
+        Ok(parse_cli_argv(&raw_argv))
+    });
+
+    // Env.*
+    reg.register("Env", "var", |_ctx, args| {
+        let key = args.first().map_or(String::new(), script_val_display);
+        match env::var(&key) {
+            Ok(v) => Ok(ScriptValue::ok(ScriptValue::str(v))),
+            Err(_) => Ok(ScriptValue::err(ScriptValue::tag("NotFound", Vec::new()))),
+        }
+    });
+    reg.register("Env", "cwd", |_ctx, _args| match env::current_dir() {
+        Ok(p) => Ok(ScriptValue::ok(ScriptValue::str(
+            p.to_string_lossy().into_owned(),
+        ))),
+        Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
+    });
+
+    // Fs.*
+    reg.register("Fs", "read_utf8", |_ctx, args| {
+        let path = args.first().map_or(String::new(), script_val_display);
+        match fs::read_to_string(&path) {
+            Ok(text) => Ok(ScriptValue::ok(ScriptValue::str(text))),
+            Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
+        }
+    });
+    reg.register("Fs", "write_utf8", |_ctx, args| {
+        let path = args.first().map_or(String::new(), script_val_display);
+        let content = args.get(1).map_or(String::new(), script_val_display);
+        match fs::write(&path, content) {
+            Ok(()) => Ok(ScriptValue::ok(ScriptValue::Unit)),
+            Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
+        }
+    });
+    reg.register("Fs", "exists", |_ctx, args| {
+        let path = args.first().map_or(String::new(), script_val_display);
+        Ok(ScriptValue::Bool(Path::new(&path).exists()))
+    });
+    reg.register("Fs", "list_dir", |_ctx, args| {
+        let path = args.first().map_or_else(|| ".".to_owned(), script_val_display);
+        match fs::read_dir(&path) {
+            Ok(entries) => {
+                let mut names = Vec::new();
+                for entry in entries.flatten() {
+                    names.push(ScriptValue::str(
+                        entry.file_name().to_string_lossy().into_owned(),
+                    ));
+                }
+                Ok(ScriptValue::ok(ScriptValue::list(names)))
+            }
+            Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
+        }
+    });
+
+    // Path.*
+    reg.register("Path", "join", |_ctx, args| {
+        let a = args.first().map_or(String::new(), script_val_display);
+        let b = args.get(1).map_or(String::new(), script_val_display);
+        Ok(ScriptValue::str(
+            Path::new(&a).join(&b).to_string_lossy().into_owned(),
+        ))
+    });
+    reg.register("Path", "basename", |_ctx, args| {
+        let a = args.first().map_or(String::new(), script_val_display);
+        let name = Path::new(&a)
+            .file_name()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        Ok(ScriptValue::str(name))
+    });
+    reg.register("Path", "dirname", |_ctx, args| {
+        let a = args.first().map_or(String::new(), script_val_display);
+        let parent = Path::new(&a)
+            .parent()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        Ok(ScriptValue::str(parent))
+    });
+
+    // Hash.*
+    reg.register("Hash", "sha256_utf8", |_ctx, args| {
+        let text = args.first().map_or(String::new(), script_val_display);
+        Ok(ScriptValue::str(sha256_hex(text.as_bytes())))
+    });
+
+    reg
+}
+
+fn parse_cli_argv(argv: &[String]) -> ScriptValue {
+    let mut flags: Vec<ScriptValue> = Vec::new();
+    let mut positionals: Vec<ScriptValue> = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let cur = &argv[i];
+        if let Some(rest) = cur.strip_prefix("--") {
+            if let Some((k, v)) = rest.split_once('=') {
+                flags.push(ScriptValue::tuple(vec![
+                    ScriptValue::str(k.to_owned()),
+                    ScriptValue::str(v.to_owned()),
+                ]));
+            } else if argv.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
+                flags.push(ScriptValue::tuple(vec![
+                    ScriptValue::str(rest.to_owned()),
+                    ScriptValue::str(argv[i + 1].clone()),
+                ]));
+                i += 1;
+            } else {
+                flags.push(ScriptValue::tuple(vec![
+                    ScriptValue::str(rest.to_owned()),
+                    ScriptValue::str("true"),
+                ]));
+            }
+        } else {
+            positionals.push(ScriptValue::str(cur.clone()));
+        }
+        i += 1;
+    }
+    let mut rec: BTreeMap<std::sync::Arc<str>, ScriptValue> = BTreeMap::new();
+    rec.insert(std::sync::Arc::from("flags"), ScriptValue::list(flags));
+    rec.insert(
+        std::sync::Arc::from("positionals"),
+        ScriptValue::list(positionals),
+    );
+    ScriptValue::record(rec)
+}
+
+fn script_val_display(val: &ScriptValue) -> String {
+    match val {
+        ScriptValue::Str(s) => s.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Executes a `.roc` script instantaneously via `roc-forge-eval`.
+pub fn run_eval_script(
+    input: &Path,
+    config: &ProjectConfig,
+    run_args: &[String],
+) -> Result<i32, ScriptError> {
+    let source = fs::read_to_string(input).map_err(|err| ScriptError::HostError {
+        module: "Cli".to_owned(),
+        function: "read_script".to_owned(),
+        message: format!("failed to read `{}`: {err}", input.display()),
+    })?;
+    let mod_name = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Main")
+        .to_owned();
+    let base_dir = input
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let loader = FsModuleLoader::new(&base_dir, &config.include_dirs);
+    let host = build_cli_host(run_args.to_vec());
+    let ctx = ScriptContext {
+        argv: run_args.to_vec(),
+        ..ScriptContext::default()
+    };
+
+    let pipeline = ScriptPipeline::from_source(&mod_name, &source)
+        .verify(config, config.int64)?
+        .authorize(CapabilityProfile::Unrestricted)?;
+    let mut eval = Evaluator::new(&host, &ctx, EvalBudget::cli_default()).with_module_loader(&loader);
+    let env = eval.load_module(&pipeline)?;
+
+    let entry_fn = if env.get("main!").is_some() {
+        "main!"
+    } else if env.get("main").is_some() {
+        "main"
+    } else {
+        // Fallback to `run_script_main` error reporting.
+        let _ = run_script_main(
+            &mod_name,
+            &source,
+            CapabilityProfile::Unrestricted,
+            &host,
+            &ctx,
+            EvalBudget::cli_default(),
+            Some(&loader),
+        )?;
+        return Ok(0);
+    };
+
+    let argv_val = ScriptValue::list(run_args.iter().map(|a| ScriptValue::str(a.clone())).collect());
+    let outcome = eval.call_function(&env, entry_fn, &[argv_val])?;
+    match outcome.value {
+        ScriptValue::Unit => Ok(0),
+        ScriptValue::I64(code) => Ok(i32::try_from(code).unwrap_or(1)),
+        ScriptValue::U64(code) => Ok(i32::try_from(code).unwrap_or(1)),
+        ScriptValue::Tag { name, payload } if name.as_ref() == "Ok" => match payload.first() {
+            Some(ScriptValue::I64(code)) => Ok(i32::try_from(*code).unwrap_or(0)),
+            Some(ScriptValue::U64(code)) => Ok(i32::try_from(*code).unwrap_or(0)),
+            _ => Ok(0),
+        },
+        ScriptValue::Tag { name, payload } if name.as_ref() == "Err" => {
+            if let Some(ScriptValue::Tag {
+                name: inner_name,
+                payload: inner_payload,
+            }) = payload.first()
+                && inner_name.as_ref() == "Exit"
+            {
+                match inner_payload.first() {
+                    Some(ScriptValue::I64(code)) => return Ok(i32::try_from(*code).unwrap_or(1)),
+                    Some(ScriptValue::U64(code)) => return Ok(i32::try_from(*code).unwrap_or(1)),
+                    _ => return Ok(1),
+                }
+            }
+            if let Some(first) = payload.first() {
+                eprintln!("script error: {first}");
+            }
+            Ok(1)
+        }
+        other => {
+            println!("{other}");
+            Ok(0)
+        }
+    }
+}
+
+/// Evaluates `expect` assertions in all collected `.roc` files using `roc-forge-eval`.
+pub fn run_eval_tests(
+    files: &[PathBuf],
+    config: &ProjectConfig,
+    int64_mode: Int64Mode,
+) -> Result<bool, ScriptError> {
+    let host = build_cli_host(Vec::new());
+    let ctx = ScriptContext::default();
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+
+    for file in files {
+        let mod_name = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Test")
+            .to_owned();
+        if config.externs.contains_key(&mod_name)
+            || roc_forge_hir::is_builtin_runtime_module(&mod_name)
+        {
+            continue;
+        }
+        let source = fs::read_to_string(file).map_err(|err| ScriptError::HostError {
+            module: "Test".to_owned(),
+            function: "read_file".to_owned(),
+            message: format!("failed to read `{}`: {err}", file.display()),
+        })?;
+        let pipeline = ScriptPipeline::from_source(&mod_name, &source)
+            .verify(config, int64_mode)?
+            .authorize(CapabilityProfile::Unrestricted)?;
+        if pipeline.hir().expects.is_empty() {
+            continue;
+        }
+        let base_dir = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let loader = FsModuleLoader::new(&base_dir, &config.include_dirs);
+        let mut eval =
+            Evaluator::new(&host, &ctx, EvalBudget::cli_default()).with_module_loader(&loader);
+        let report = eval.run_expects(&pipeline)?;
+        total_passed += report.passed_count();
+        total_failed += report.failed_count();
+        if report.is_ok() {
+            println!(
+                "  PASS {} ({} expect{}, {} steps)",
+                file.display(),
+                report.passed_count(),
+                if report.passed_count() == 1 { "" } else { "s" },
+                report.steps_consumed
+            );
+        } else {
+            eprintln!(
+                "  FAIL {} ({} passed, {} failed)",
+                file.display(),
+                report.passed_count(),
+                report.failed_count()
+            );
+            for r in &report.results {
+                if !r.passed {
+                    eprintln!(
+                        "    expect #{}: {}",
+                        r.index + 1,
+                        r.detail.as_deref().unwrap_or("assertion evaluated to False")
+                    );
+                }
+            }
+        }
+    }
+
+    println!(
+        "\nroc-forge test (eval): {total_passed} passed, {total_failed} failed."
+    );
+    Ok(total_failed == 0)
+}
+
+/// Parses `--wasm-backend=direct|rust-wasip2`.
+pub fn parse_wasm_backend(raw: &str) -> Result<WasmCompileMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "direct" | "arena" | "encoder" => Ok(WasmCompileMode::Direct),
+        "rust-wasip2" | "wasip2" | "component" => Ok(WasmCompileMode::RustWasiP2),
+        other => Err(format!(
+            "unknown --wasm-backend `{other}` (expected `direct` or `rust-wasip2`)"
+        )),
+    }
+}
+
+/// Compiles a `.roc` script into a `.wasm` binary (direct bump-arena or WASI P2 Component)
+/// and writes it to `out_dir/<ModuleName>.wasm`.
+pub fn build_wasm_file(
+    input: &Path,
+    out_dir: &Path,
+    config: &ProjectConfig,
+    mode: WasmCompileMode,
+) -> Result<PathBuf, ScriptError> {
+    let source = fs::read_to_string(input).map_err(|err| ScriptError::HostError {
+        module: "Cli".to_owned(),
+        function: "read_script".to_owned(),
+        message: format!("failed to read `{}`: {err}", input.display()),
+    })?;
+    let mod_name = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Main")
+        .to_owned();
+    let pipeline = ScriptPipeline::from_source(&mod_name, &source)
+        .verify(config, config.int64)?
+        .authorize(CapabilityProfile::Unrestricted)?;
+    let artifact = compile_wasm(&pipeline, config, mode)?;
+    fs::create_dir_all(out_dir).map_err(|err| ScriptError::HostError {
+        module: "Cli".to_owned(),
+        function: "create_dir_all".to_owned(),
+        message: format!("failed to create `{}`: {err}", out_dir.display()),
+    })?;
+    let out_path = out_dir.join(format!("{mod_name}.wasm"));
+    fs::write(&out_path, &artifact.bytes).map_err(|err| ScriptError::HostError {
+        module: "Cli".to_owned(),
+        function: "write_wasm".to_owned(),
+        message: format!("failed to write `{}`: {err}", out_path.display()),
+    })?;
+    println!(
+        "Built {} ({} bytes, mode={:?}, component={}, sha256={})",
+        out_path.display(),
+        artifact.bytes.len(),
+        artifact.mode,
+        artifact.is_component,
+        &artifact.sha256[..12]
+    );
+    Ok(out_path)
+}
+
+/// Compiles and executes a `.roc` script inside the sandboxed Wasmtime engine.
+pub fn run_wasm_script(
+    input: &Path,
+    config: &ProjectConfig,
+    mode: WasmCompileMode,
+    entry_fn: Option<&str>,
+    run_args: &[String],
+) -> Result<i32, ScriptError> {
+    let source = fs::read_to_string(input).map_err(|err| ScriptError::HostError {
+        module: "Cli".to_owned(),
+        function: "read_script".to_owned(),
+        message: format!("failed to read `{}`: {err}", input.display()),
+    })?;
+    let mod_name = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Main")
+        .to_owned();
+    let pipeline = ScriptPipeline::from_source(&mod_name, &source)
+        .verify(config, config.int64)?
+        .authorize(CapabilityProfile::Unrestricted)?;
+
+    let target_fn = entry_fn.map_or_else(
+        || {
+            pipeline
+                .hir()
+                .bindings
+                .iter()
+                .find(|b| b.name == "main!" || b.name == "main")
+                .or_else(|| pipeline.hir().bindings.first())
+                .map_or_else(|| "main".to_owned(), |b| b.name.clone())
+        },
+        str::to_owned,
+    );
+
+    let artifact = compile_wasm(&pipeline, config, mode)?;
+    let engine = WasmScriptEngine::new()?;
+    let budget = EvalBudget::cli_default();
+
+    if artifact.is_component {
+        let sv_args: Vec<ScriptValue> = run_args.iter().map(|s| parse_cli_scalar(s)).collect();
+        let outcome = engine.call_component_json(&artifact.bytes, &target_fn, &sv_args, budget)?;
+        println!("{}", outcome.value);
+        Ok(0)
+    } else {
+        let i64_args: Vec<i64> = run_args
+            .iter()
+            .map(|s| s.parse::<i64>().unwrap_or(0))
+            .collect();
+        let (val, _fuel) = engine.call_core_i64(
+            &artifact.bytes,
+            &target_fn,
+            &i64_args,
+            build_cli_host(run_args.to_vec()),
+            ScriptContext {
+                argv: run_args.to_vec(),
+                ..ScriptContext::default()
+            },
+            budget,
+        )?;
+        println!("{val}");
+        Ok(0)
+    }
+}
+
+fn parse_cli_scalar(raw: &str) -> ScriptValue {
+    if raw == "true" {
+        return ScriptValue::Bool(true);
+    }
+    if raw == "false" {
+        return ScriptValue::Bool(false);
+    }
+    if let Ok(n) = raw.parse::<i64>() {
+        return ScriptValue::I64(n);
+    }
+    if let Ok(f) = raw.parse::<f64>() {
+        return ScriptValue::F64(f);
+    }
+    ScriptValue::str(raw.to_owned())
+}
+
+/// Runs an interactive Roc 0.1.0 REPL loop on stdin/stdout.
+pub fn run_repl() -> io::Result<()> {
+    let mut repl = ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Unrestricted);
+    let host = build_cli_host(Vec::new());
+    let ctx = ScriptContext::default();
+
+    println!("roc-forge repl (Roc 0.1.0 eval engine) — type :help or :quit");
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut line = String::new();
+
+    loop {
+        print!("roc> ");
+        stdout.flush()?;
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            println!();
+            break;
+        }
+        let trimmed = line.trim();
+        match trimmed {
+            "" => {}
+            ":quit" | ":q" | ":exit" => break,
+            ":reset" => {
+                repl.reset();
+                println!("(session reset)");
+            }
+            ":vars" => {
+                let syms = repl.defined_symbols();
+                if syms.is_empty() {
+                    println!("(no definitions)");
+                } else {
+                    for (k, v) in syms {
+                        println!("  {k} => {v}");
+                    }
+                }
+            }
+            ":help" | ":h" => {
+                println!("Commands: :vars, :reset, :load <file.roc>, :quit");
+            }
+            other if other.starts_with(":load ") => {
+                let path = other.trim_start_matches(":load ").trim();
+                match fs::read_to_string(path) {
+                    Ok(src) => {
+                        for def_line in src.lines() {
+                            let d = def_line.trim();
+                            if d.is_empty()
+                                || d.starts_with('#')
+                                || d.starts_with("module ")
+                                || d.starts_with("app ")
+                                || d.starts_with("import ")
+                            {
+                                continue;
+                            }
+                            if let Err(err) = repl.eval_line(d, &host, &ctx) {
+                                eprintln!("error loading `{d}`: {err}");
+                                break;
+                            }
+                        }
+                        println!("loaded {path}");
+                    }
+                    Err(err) => eprintln!("failed to read `{path}`: {err}"),
+                }
+            }
+            expr => match repl.eval_line(expr, &host, &ctx) {
+                Ok(ScriptValue::Unit) => {}
+                Ok(val) => println!("{val}"),
+                Err(err) => eprintln!("error: {err}"),
+            },
+        }
+    }
+    Ok(())
+}

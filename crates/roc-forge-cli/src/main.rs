@@ -1,4 +1,5 @@
 mod scaffold;
+mod script_cli;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -28,7 +29,12 @@ use roc_forge_hir::{
 };
 use roc_forge_syntax::{ModuleFile, SyntaxError, parse_module};
 use roc_forge_types::{SemanticDiagnostic, TypedModule, check_semantics, typecheck_module};
+use roc_forge_wasm::WasmCompileMode;
 use scaffold::{InitMode, UiPreset, plan_scaffold, sync_std_package, write_scaffold};
+use script_cli::{
+    ScriptEngine, build_wasm_file, parse_wasm_backend, run_eval_script, run_eval_tests, run_repl,
+    run_wasm_script,
+};
 
 // --- Typestate Compiler Pipeline ---
 
@@ -123,6 +129,8 @@ enum CliCommand {
         int64: Option<Int64Mode>,
         sourcemap: bool,
         bin: bool,
+        wasm: bool,
+        wasm_backend: WasmCompileMode,
         release: bool,
         config_path: Option<PathBuf>,
     },
@@ -134,16 +142,21 @@ enum CliCommand {
     Test {
         input: PathBuf,
         emit: Option<EmitTarget>,
+        engine: Option<ScriptEngine>,
         int64: Option<Int64Mode>,
         config_path: Option<PathBuf>,
     },
     Run {
         input: PathBuf,
         emit: Option<EmitTarget>,
+        engine: Option<ScriptEngine>,
+        wasm_backend: WasmCompileMode,
+        entry_fn: Option<String>,
         release: bool,
         config_path: Option<PathBuf>,
         run_args: Vec<String>,
     },
+    Repl,
     Bindgen {
         input: PathBuf,
         module_name: Option<String>,
@@ -187,8 +200,15 @@ enum CliError {
     RustCompile {
         diagnostics: Vec<String>,
     },
+    Script(roc_forge_script::ScriptError),
     TestFailed(i32),
     RunFailed(i32),
+}
+
+impl From<roc_forge_script::ScriptError> for CliError {
+    fn from(value: roc_forge_script::ScriptError) -> Self {
+        Self::Script(value)
+    }
 }
 
 impl From<std::io::Error> for CliError {
@@ -244,6 +264,7 @@ impl fmt::Display for CliError {
                 }
                 Ok(())
             }
+            Self::Script(err) => write!(f, "{err}"),
             Self::TestFailed(code) => write!(f, "test runner exited with status {code}"),
             Self::RunFailed(code) => write!(f, "program exited with status {code}"),
         }
@@ -256,11 +277,12 @@ roc-forge — Roc 0.1.0 to TypeScript / JavaScript / Web Components / Rust trans
 USAGE:
   roc-forge init    [dir] [--template web-component|roc-cli] [--cli-std <path>] [--ui minimal|wa|daisy] [--hmr|--no-hmr] [--stubs-only] [--force]
   roc-forge stubs   [dir] [--rust]
-  roc-forge build   <file.roc|dir> [--out <dir|bin>] [--emit ts|js|js+dts|test|rs] [--bin] [--release] [--int64 number|bigint] [--sourcemap] [--config <roc-forge.toml>]
+  roc-forge build   <file.roc|dir> [--out <dir|bin>] [--emit ts|js|js+dts|test|rs] [--wasm] [--wasm-backend direct|rust-wasip2] [--bin] [--release] [--int64 number|bigint] [--sourcemap] [--config <roc-forge.toml>]
   roc-forge watch   <file.roc|dir> [--out <dir>] [--emit ts|js|js+dts|rs] [--check] [--int64 number|bigint] [--sourcemap] [--interval <ms>] [--exec <cmd>] [--notify <url>] [--config <roc-forge.toml>]
   roc-forge check   <file.roc|dir> [--emit rs] [--config <roc-forge.toml>]
-  roc-forge test    <file.roc|dir> [--emit test|rs] [--int64 number|bigint] [--config <roc-forge.toml>]
-  roc-forge run     <file.roc> [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge test    <file.roc|dir> [--emit test|rs] [--engine eval|rs] [--int64 number|bigint] [--config <roc-forge.toml>]
+  roc-forge run     <file.roc> [--engine eval|wasm|rs] [--wasm-backend direct|rust-wasip2] [--fn <name>] [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge repl
   roc-forge bindgen <file.ts|.d.ts> [--module <Name>] [--from <specifier>] [--out <dir>]
 ";
 
@@ -275,6 +297,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     let mut input: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut emit: Option<EmitTarget> = None;
+    let mut engine: Option<ScriptEngine> = None;
     let mut int64: Option<Int64Mode> = None;
     let mut sourcemap = false;
     let mut interval_ms: u64 = 250;
@@ -292,6 +315,9 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     let mut stubs_only = false;
     let mut force = false;
     let mut bin = false;
+    let mut wasm = false;
+    let mut wasm_backend = WasmCompileMode::Direct;
+    let mut entry_fn: Option<String> = None;
     let mut release = false;
     let mut run_args: Vec<String> = Vec::new();
 
@@ -321,6 +347,9 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             }
             "--emit" => {
                 emit = Some(next_val("--emit", &mut i)?.parse()?);
+            }
+            "--engine" => {
+                engine = Some(next_val("--engine", &mut i)?.parse().map_err(CliError::Usage)?);
             }
             "--int64" => {
                 int64 = Some(next_val("--int64", &mut i)?.parse()?);
@@ -380,6 +409,16 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             "--bin" => {
                 bin = true;
             }
+            "--wasm" => {
+                wasm = true;
+            }
+            "--wasm-backend" => {
+                wasm_backend =
+                    parse_wasm_backend(&next_val("--wasm-backend", &mut i)?).map_err(CliError::Usage)?;
+            }
+            "--fn" => {
+                entry_fn = Some(next_val("--fn", &mut i)?);
+            }
             "--release" => {
                 release = true;
             }
@@ -432,6 +471,10 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
         });
     }
 
+    if sub == "repl" {
+        return Ok(CliCommand::Repl);
+    }
+
     let input =
         input.ok_or_else(|| CliError::Usage("missing input file or directory".into()))?;
     match sub {
@@ -442,6 +485,8 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             int64,
             sourcemap,
             bin,
+            wasm,
+            wasm_backend,
             release,
             config_path,
         }),
@@ -453,12 +498,16 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
         "test" => Ok(CliCommand::Test {
             input,
             emit,
+            engine,
             int64,
             config_path,
         }),
         "run" => Ok(CliCommand::Run {
             input,
             emit,
+            engine,
+            wasm_backend,
+            entry_fn,
             release,
             config_path,
             run_args,
@@ -978,10 +1027,17 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             int64,
             sourcemap,
             bin,
+            wasm,
+            wasm_backend,
             release,
             config_path,
         } => {
             let config = load_config(&input, config_path.as_deref())?;
+            if wasm {
+                let target_dir = out_dir.unwrap_or_else(|| PathBuf::from(&config.out_dir));
+                let _ = build_wasm_file(&input, &target_dir, &config, wasm_backend)?;
+                return Ok(());
+            }
             let target = emit.unwrap_or(config.emit);
             if target == EmitTarget::Rust && (bin || release) {
                 return build_rust_binary(
@@ -1160,11 +1216,25 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
         CliCommand::Test {
             input,
             emit,
+            engine,
             int64,
             config_path,
         } => {
             let mut config = load_config(&input, config_path.as_deref())?;
-            let effective_target = emit.unwrap_or(config.emit);
+            if engine == Some(ScriptEngine::Eval) {
+                let int64_mode = int64.unwrap_or(config.int64);
+                let files = collect_roc_files(&input)?;
+                let ok = run_eval_tests(&files, &config, int64_mode)?;
+                if !ok {
+                    return Err(CliError::TestFailed(1));
+                }
+                return Ok(());
+            }
+            let effective_target = if engine == Some(ScriptEngine::Rs) {
+                EmitTarget::Rust
+            } else {
+                emit.unwrap_or(config.emit)
+            };
             if effective_target == EmitTarget::Rust {
                 return run_rust_tests(&input, config_path.as_deref(), &config, int64);
             }
@@ -1247,18 +1317,50 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
         CliCommand::Run {
             input,
             emit,
+            engine,
+            wasm_backend,
+            entry_fn,
             release,
             config_path,
             run_args,
         } => {
             let config = load_config(&input, config_path.as_deref())?;
-            let target = emit.unwrap_or(EmitTarget::Rust);
-            if target != EmitTarget::Rust {
-                return Err(CliError::Usage(
-                    "`roc-forge run` currently supports `--emit=rs` (Rust native execution)".into(),
-                ));
+            let effective_engine = engine.unwrap_or_else(|| {
+                if emit == Some(EmitTarget::Rust) {
+                    ScriptEngine::Rs
+                } else {
+                    ScriptEngine::Eval
+                }
+            });
+            match effective_engine {
+                ScriptEngine::Eval => {
+                    let exit_code = run_eval_script(&input, &config, &run_args)?;
+                    if exit_code != 0 {
+                        return Err(CliError::RunFailed(exit_code));
+                    }
+                    Ok(())
+                }
+                ScriptEngine::Wasm => {
+                    let exit_code = run_wasm_script(
+                        &input,
+                        &config,
+                        wasm_backend,
+                        entry_fn.as_deref(),
+                        &run_args,
+                    )?;
+                    if exit_code != 0 {
+                        return Err(CliError::RunFailed(exit_code));
+                    }
+                    Ok(())
+                }
+                ScriptEngine::Rs => {
+                    run_rust_app(&input, config_path.as_deref(), &config, release, &run_args)
+                }
             }
-            run_rust_app(&input, config_path.as_deref(), &config, release, &run_args)
+        }
+        CliCommand::Repl => {
+            run_repl()?;
+            Ok(())
         }
     }
 }
@@ -2910,8 +3012,12 @@ ValidDomain :: [].{
         .expect("write v1");
 
         let run_once = || {
-            let cmd = parse_cli(&["run".to_string(), src_path.to_string_lossy().into_owned()])
-                .expect("parse run");
+            let cmd = parse_cli(&[
+                "run".to_string(),
+                "--engine=rs".to_string(),
+                src_path.to_string_lossy().into_owned(),
+            ])
+            .expect("parse run");
             run(cmd)
         };
         assert!(matches!(run_once(), Err(CliError::RunFailed(3))));

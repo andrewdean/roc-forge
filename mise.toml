@@ -43,7 +43,15 @@ run = "cargo build --release -p roc-forge-cli"
 description = "Install the roc-forge binary into ~/.cargo/bin for reuse across projects"
 run = "cargo install --path crates/roc-forge-cli --force"
 
+[tasks.check-wasm32]
+description = "Verify roc-forge-script and roc-forge-eval compile cleanly to wasm32-unknown-unknown (browser playground ready)"
+run = "cargo check --target wasm32-unknown-unknown -p roc-forge-script -p roc-forge-eval"
+
+[tasks.test-script]
+description = "Run dual-engine scripting tests (eval interpreter, WASI P2 Component Model, direct wasm-encoder)"
+run = "cargo test -p roc-forge-script -p roc-forge-eval -p roc-forge-wasm"
+
 [tasks.verify-all]
-description = "Full CI gate: Clippy, Rust tests, JS runtime tests, and Roc example tests"
-depends = ["lint", "test"]
+description = "Full CI gate: Clippy, Rust tests, wasm32 check, JS runtime tests, and Roc example tests"
+depends = ["lint", "check-wasm32", "test"]
 run = "echo '==> roc-forge verify-all PASSED'"

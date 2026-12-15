@@ -14,6 +14,9 @@ roc-forge-syntax = { path = "../roc-forge-syntax" }
 roc-forge-hir = { path = "../roc-forge-hir" }
 roc-forge-types = { path = "../roc-forge-types" }
 roc-forge-codegen = { path = "../roc-forge-codegen" }
+roc-forge-script = { path = "../roc-forge-script" }
+roc-forge-eval = { path = "../roc-forge-eval" }
+roc-forge-wasm = { path = "../roc-forge-wasm" }
 
 [lints]
 workspace = true

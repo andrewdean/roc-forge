@@ -6,11 +6,14 @@ members = [
     "crates/roc-forge-types",
     "crates/roc-forge-codegen",
     "crates/roc-forge-bindgen",
+    "crates/roc-forge-script",
+    "crates/roc-forge-eval",
+    "crates/roc-forge-wasm",
     "crates/roc-forge-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"

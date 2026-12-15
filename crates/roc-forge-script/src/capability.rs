@@ -1,0 +1,107 @@
+//! Static capability profiles and import verification for sandboxed Roc scripts.
+
+use std::collections::BTreeSet;
+
+use roc_forge_hir::{HirModule, ResolvedImport};
+use serde::{Deserialize, Serialize};
+
+use crate::error::ScriptError;
+
+/// Pure standard library modules that never perform ambient I/O and are always permitted.
+pub const BUILTIN_PURE_MODULES: &[&str] = &[
+    "Bool", "Dict", "F64", "I64", "Intl", "Json", "List", "Math", "Num", "Regex", "Result", "Set",
+    "Str", "Try", "U64", "U8",
+];
+
+/// Governance classification tier for a Roc script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptTier {
+    /// Zero ambient I/O: workflow predicates, form validators, derived calculations.
+    Pure,
+    /// Portal-hosted script bound to Cedar-authorized capability interfaces.
+    PortalHosted,
+    /// Vectorized Arrow/DataFusion UDF (data quality rules, semantic expressions).
+    DataUdf,
+    /// Local developer / operational CLI script (`roc-forge run` + `roc-cli-std`).
+    CliOps,
+}
+
+/// Static capability allowlist enforced at script verification time (before execution!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapabilityProfile {
+    /// Only built-in pure modules (zero external host imports permitted).
+    Pure,
+    /// Built-in pure modules plus an explicit allowlist of host module aliases (e.g. `["Time", "CatalogRead"]`).
+    AllowList(BTreeSet<String>),
+    /// Trusted CLI / local development mode permitting any registered host module.
+    Unrestricted,
+}
+
+impl CapabilityProfile {
+    /// Constructs an allowlist profile from module names.
+    pub fn allow_list(modules: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::AllowList(modules.into_iter().map(Into::into).collect())
+    }
+
+    /// Returns true if importing host module `alias` is permitted by this profile.
+    pub fn permits_host_module(&self, alias: &str) -> bool {
+        if BUILTIN_PURE_MODULES.contains(&alias) {
+            return true;
+        }
+        match self {
+            Self::Pure => false,
+            Self::AllowList(allowed) => allowed.contains(alias),
+            Self::Unrestricted => true,
+        }
+    }
+}
+
+/// Statically inspects every import declared in `module` against `profile`.
+///
+/// Fails closed with `ScriptError::CapabilityDenied` if any import is outside the allowed profile.
+pub fn verify_module_capabilities(
+    module: &HirModule,
+    profile: &CapabilityProfile,
+) -> Result<(), ScriptError> {
+    for imp in &module.imports {
+        match imp {
+            ResolvedImport::BuiltinRuntime { alias } => {
+                if !profile.permits_host_module(alias) {
+                    return Err(ScriptError::CapabilityDenied {
+                        module: alias.clone(),
+                        reason: format!(
+                            "builtin module `{alias}` is not permitted under capability profile {profile:?}"
+                        ),
+                    });
+                }
+            }
+            ResolvedImport::ExternJs { alias, .. } | ResolvedImport::ExternRust { alias, .. } => {
+                if !profile.permits_host_module(alias) {
+                    return Err(ScriptError::CapabilityDenied {
+                        module: alias.clone(),
+                        reason: format!(
+                            "host capability module `{alias}` is forbidden under capability profile {profile:?}"
+                        ),
+                    });
+                }
+            }
+            ResolvedImport::RocModule {
+                alias, import_path, ..
+            } => {
+                // Package imports (`pf.Fs`, `cli.Http`, `host.Kv`) arrive as `RocModule` when not
+                // explicitly mapped in `roc-forge.toml`; enforce capability checks on any package-style import.
+                let is_package_import = import_path.contains('.');
+                if is_package_import && !profile.permits_host_module(alias) {
+                    return Err(ScriptError::CapabilityDenied {
+                        module: alias.clone(),
+                        reason: format!(
+                            "package capability `{import_path}` (`{alias}`) is forbidden under capability profile {profile:?}"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,17 @@
+[package]
+name = "roc-forge-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Shared WIT-aligned value model, capability profiles, execution budgets, and typestate verification pipeline for roc-forge scripting engines (eval & WASM)"
+
+[dependencies]
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+roc-forge-types = { path = "../roc-forge-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

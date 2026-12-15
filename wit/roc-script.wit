@@ -1,0 +1,68 @@
+package roc-forge:script@0.2.0;
+
+/// Canonical WIT value and error types shared across `roc-forge-script`, `roc-forge-eval`,
+/// `roc-forge-wasm` (Component Model & direct linear-memory ABI), and downstream host applications.
+interface types {
+    /// JSON-serialized canonical `ScriptValue` payload for nested records, lists, and tag unions.
+    type value-json = string;
+
+    record script-context {
+        tenant-id: option<string>,
+        principal-id: option<string>,
+        trace-id: option<string>,
+        now-unix-ms: u64,
+        argv: list<string>,
+    }
+
+    record exec-metrics {
+        fuel-consumed: u64,
+        peak-memory-bytes: u64,
+    }
+
+    variant script-error {
+        capability-denied(string),
+        revoked(string),
+        fuel-exhausted(u64),
+        memory-limit-exceeded(u64),
+        timeout-ms(u64),
+        host-error(string),
+        type-mismatch(string),
+        runtime-trap(string),
+    }
+}
+
+/// Capability-scoped host interface. Only linked for `hosted-script` worlds;
+/// `pure-script` and `data-udf` worlds have ZERO host imports.
+interface host {
+    use types.{script-context, script-error, value-json};
+
+    call: func(
+        ctx: script-context,
+        module-name: string,
+        function-name: string,
+        args-json: value-json,
+    ) -> result<value-json, script-error>;
+}
+
+/// Pure sandboxed Roc script world (zero host imports, zero ambient I/O).
+world pure-script {
+    use types.{script-error, value-json};
+
+    export call-json: func(function-name: string, args-json: value-json) -> result<value-json, script-error>;
+}
+
+/// Capability-bound Roc script world (portal automations, CLI scripts, governed workflows).
+world hosted-script {
+    import host;
+    use types.{script-error, value-json};
+
+    export call-json: func(function-name: string, args-json: value-json) -> result<value-json, script-error>;
+}
+
+/// Vectorized DataFusion / Arrow scalar & batch UDF world (zero host imports).
+world data-udf {
+    export eval-f64: func(x: f64) -> f64;
+    export eval-i64: func(x: i64) -> i64;
+    export eval-batch-f64: func(values: list<f64>) -> list<f64>;
+    export eval-batch-i64: func(values: list<i64>) -> list<i64>;
+}

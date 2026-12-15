@@ -1,0 +1,18 @@
+[package]
+name = "roc-forge-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Safe (#![forbid(unsafe_code)]), wasm32-compatible embedded Roc 0.1.0 HIR interpreter with cooperative fuel, memory, recursion, and capability sandboxing"
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-script = { path = "../roc-forge-script" }
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+roc-forge-types = { path = "../roc-forge-types" }
+serde_json = "1"
+
+[lints]
+workspace = true

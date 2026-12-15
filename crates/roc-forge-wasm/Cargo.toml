@@ -1,0 +1,24 @@
+[package]
+name = "roc-forge-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-path WebAssembly compiler and Wasmtime sandbox (WASI P2 Component Model + direct wasm-encoder bump-arena emitter) for Roc 0.1.0 scripts"
+
+[dependencies]
+roc-forge-codegen = { path = "../roc-forge-codegen" }
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-script = { path = "../roc-forge-script" }
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+roc-forge-types = { path = "../roc-forge-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-encoder = "0.229"
+wasmtime = { version = "31", default-features = false, features = ["cranelift", "runtime", "component-model", "std"] }
+wasmtime-wasi = "31"
+
+[dev-dependencies]
+roc-forge-eval = { path = "../roc-forge-eval" }
+
+[lints]
+workspace = true
