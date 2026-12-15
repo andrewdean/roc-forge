@@ -1,0 +1,57 @@
+[emit]
+format = "js+dts"
+int64 = "number"
+out_dir = "dist"
+
+# Direct ESM binding to CodeMirror 6 SQL — zero hand-written JS bridge required!
+[extern.CodeMirror]
+from = "/vendor/codemirror-sql.mjs"
+
+[extern.CodeMirror.symbols]
+new_compartment = "new:Compartment"
+new_editor_view = "new:EditorView"
+state_create = "static:EditorState.create"
+keymap_of = "static:keymap.of"
+update_listener_of = "static:EditorView.updateListener.of"
+highlight_style_define = "static:HighlightStyle.define"
+line_wrapping = "value:EditorView.lineWrapping"
+postgresql = "value:PostgreSQL"
+close_brackets_keymap = "value:closeBracketsKeymap"
+completion_keymap = "value:completionKeymap"
+default_keymap = "value:defaultKeymap"
+history_keymap = "value:historyKeymap"
+tag_keyword = "value:tags.keyword"
+tag_string = "value:tags.string"
+tag_number = "value:tags.number"
+line_numbers = "lineNumbers"
+highlight_active_line_gutter = "highlightActiveLineGutter"
+highlight_active_line = "highlightActiveLine"
+draw_selection = "drawSelection"
+history = "history"
+bracket_matching = "bracketMatching"
+close_brackets = "closeBrackets"
+autocompletion = "autocompletion"
+placeholder = "placeholder"
+sql = "sql"
+syntax_highlighting = "syntaxHighlighting"
+compartment_of = "method:of"
+view_dispatch = "method:dispatch"
+view_destroy = "method:destroy"
+view_doc = "get:state.doc"
+doc_to_str = "method:toString"
+doc_len = "get:length"
+update_doc_changed = "get:docChanged"
+update_selection_set = "get:selectionSet"
+update_head = "get:state.selection.main.head"
+update_doc = "get:state.doc"
+line_at = "method:lineAt"
+line_number = "get:number"
+line_from = "get:from"
+
+[component.arrow-sql-editor]
+module = "ArrowSqlEditor"
+class_name = "ArrowSqlEditorElement"
+dom = "light"
+mount = "first-child"
+observed_attributes = ["sql-value", "explain", "role", "ticket", "ws-url", "active", "storage-seq", "history-json", "saved-json"]
+properties = ["sql-value"]

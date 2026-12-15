@@ -1,0 +1,19 @@
+[package]
+name = "roc-forge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "roc-forge"
+path = "src/main.rs"
+
+[dependencies]
+roc-forge-bindgen = { path = "../roc-forge-bindgen" }
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-types = { path = "../roc-forge-types" }
+roc-forge-codegen = { path = "../roc-forge-codegen" }
+
+[lints]
+workspace = true

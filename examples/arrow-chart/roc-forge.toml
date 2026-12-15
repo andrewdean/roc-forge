@@ -1,0 +1,22 @@
+[emit]
+format = "js+dts"
+int64 = "number"
+out_dir = "dist"
+
+# Direct ESM binding to Apache Arrow — zero hand-written JS bridge required!
+[extern.ApacheArrow]
+from = "/vendor/apache-arrow.mjs"
+
+[extern.ApacheArrow.symbols]
+table_from_ipc = "tableFromIPC"
+num_rows = "get:numRows"
+get_child_at = "method:getChildAt"
+col_get = "method:get"
+
+[component.arrow-chart]
+module = "ArrowChart"
+class_name = "ArrowChartElement"
+dom = "light"
+mount = "first-child"
+observed_attributes = ["ticket", "group-by", "value-col", "chart-title", "value-label", "active-value", "live", "filter-key"]
+properties = ["ticket"]

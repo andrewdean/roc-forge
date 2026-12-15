@@ -1,0 +1,36 @@
+[emit]
+format = "js+dts"
+int64 = "number"
+out_dir = "dist"
+
+# Direct ESM bindings to Apache Arrow & AG Grid 33 — zero hand-written JS bridge required!
+[extern.ApacheArrow]
+from = "/vendor/apache-arrow.mjs"
+
+[extern.ApacheArrow.symbols]
+table_from_ipc = "tableFromIPC"
+schema_fields = "get:schema.fields"
+num_rows = "get:numRows"
+get_child_at = "method:getChildAt"
+col_get = "method:get"
+field_name = "get:name"
+field_type = "get:type"
+is_date = "static:DataType.isDate"
+
+[extern.AgGrid]
+from = "/vendor/ag-grid-community.mjs"
+
+[extern.AgGrid.symbols]
+all_community_module = "value:AllCommunityModule"
+register_modules = "static:ModuleRegistry.registerModules"
+create_grid = "createGrid"
+set_grid_option = "method:setGridOption"
+destroy = "method:destroy"
+
+[component.arrow-grid]
+module = "ArrowGrid"
+class_name = "ArrowGridElement"
+dom = "light"
+mount = "first-child"
+observed_attributes = ["ticket", "col-config", "live", "clear-seq", "row-id"]
+properties = ["ticket"]

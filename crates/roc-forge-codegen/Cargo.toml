@@ -1,0 +1,13 @@
+[package]
+name = "roc-forge-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-types = { path = "../roc-forge-types" }
+
+[lints]
+workspace = true

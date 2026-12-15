@@ -1,0 +1,31 @@
+[tools]
+"github:roc-lang/roc" = "0.1.0"
+rust = "stable"
+
+[tasks.check]
+description = "Check all roc-forge crates"
+run = "cargo check --workspace --all-targets"
+
+[tasks.lint]
+description = "Run strict Clippy across the roc-forge workspace"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run all Rust workspace tests, JS Web Component runtime tests, and example tests"
+run = """
+set -eu
+cargo test --workspace
+node --test runtime/web-component.test.mjs
+cargo run -p roc-forge-cli -- test examples/arrow-kpi
+cargo run -p roc-forge-cli -- test examples/arrow-chart
+cargo run -p roc-forge-cli -- test examples/arrow-grid
+cargo run -p roc-forge-cli -- test examples/arrow-sql-editor
+"""
+
+[tasks.build]
+description = "Build the roc-forge release binary"
+run = "cargo build --release -p roc-forge-cli"
+
+[tasks.install]
+description = "Install the roc-forge binary into ~/.cargo/bin"
+run = "cargo install --path crates/roc-forge-cli --force"

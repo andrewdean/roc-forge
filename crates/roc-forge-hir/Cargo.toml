@@ -1,0 +1,11 @@
+[package]
+name = "roc-forge-hir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+
+[lints]
+workspace = true
