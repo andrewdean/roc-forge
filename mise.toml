@@ -11,7 +11,7 @@ description = "Run strict Clippy across the roc-forge workspace"
 run = "cargo clippy --workspace --all-targets -- -D warnings"
 
 [tasks.test]
-description = "Run all Rust workspace tests, JS Web Component runtime tests, and example tests"
+description = "Run all Rust workspace tests, JS Web Component runtime tests, and Roc example tests"
 run = """
 set -eu
 cargo test --workspace
@@ -22,10 +22,28 @@ cargo run -p roc-forge-cli -- test examples/arrow-grid
 cargo run -p roc-forge-cli -- test examples/arrow-sql-editor
 """
 
+[tasks.check-examples]
+description = "Run native roc test on all pure-Roc Web Component examples"
+run = """
+set -eu
+for ex in arrow-kpi arrow-chart arrow-grid arrow-sql-editor; do
+  cargo run -p roc-forge-cli -- stubs "examples/${ex}"
+done
+roc test examples/arrow-kpi/ArrowKpi.roc
+roc test examples/arrow-chart/ArrowChart.roc
+roc test examples/arrow-grid/ArrowGrid.roc
+roc test examples/arrow-sql-editor/ArrowSqlEditor.roc
+"""
+
 [tasks.build]
 description = "Build the roc-forge release binary"
 run = "cargo build --release -p roc-forge-cli"
 
 [tasks.install]
-description = "Install the roc-forge binary into ~/.cargo/bin"
+description = "Install the roc-forge binary into ~/.cargo/bin for reuse across projects"
 run = "cargo install --path crates/roc-forge-cli --force"
+
+[tasks.verify-all]
+description = "Full CI gate: Clippy, Rust tests, JS runtime tests, and Roc example tests"
+depends = ["lint", "test"]
+run = "echo '==> roc-forge verify-all PASSED'"
