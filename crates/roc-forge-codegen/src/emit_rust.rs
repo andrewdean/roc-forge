@@ -1647,6 +1647,13 @@ impl RustEmitter {
                 );
                 return format!("dbg!({val})");
             }
+            if name == "echo!" {
+                let msg = args.first().map_or_else(
+                    || "String::new()".to_string(),
+                    |a| self.emit_expr(&a.node, Some(&RustType::String), locals, indent),
+                );
+                return format!("println!(\"{{}}\", {msg})");
+            }
         }
 
         // 3. Regular module, nominal associated fn, or local function call

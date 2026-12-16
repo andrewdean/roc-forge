@@ -765,6 +765,50 @@ impl<'a> Evaluator<'a> {
             return self.call_qualified(path, member, &eval_args, env);
         }
 
+        // Built-in unqualified Roc 0.1.0 functions (`echo!`, `dbg`, `inspect`, `crash`) when not shadowed.
+        if let Expr::Ident(name) = &callee.node
+            && env.get(name).is_none()
+        {
+            match name.as_str() {
+                "echo!" => {
+                    let msg = eval_args
+                        .first()
+                        .map_or_else(String::new, Val::to_interp_string);
+                    let res = self.host.invoke(
+                        self.ctx,
+                        "Term",
+                        "println",
+                        &[ScriptValue::str(msg)],
+                    )?;
+                    return Ok(Val::from_script_value(&res));
+                }
+                "dbg" => {
+                    let val = eval_args.into_iter().next().unwrap_or(Val::Unit);
+                    let _ = self.host.invoke(
+                        self.ctx,
+                        "Term",
+                        "eprintln",
+                        &[ScriptValue::str(format!("[dbg] {val}"))],
+                    );
+                    return Ok(val);
+                }
+                "inspect" => {
+                    let text = eval_args
+                        .first()
+                        .map_or_else(|| "()".to_owned(), ToString::to_string);
+                    self.charge_bytes(text.len())?;
+                    return Ok(Val::str(text));
+                }
+                "crash" => {
+                    let msg = eval_args
+                        .first()
+                        .map_or_else(|| "roc crash".to_owned(), Val::to_interp_string);
+                    return Err(Flow::Err(ScriptError::AssertionFailed { message: msg }));
+                }
+                _ => {}
+            }
+        }
+
         let callee_val = self.eval_expr(callee, env)?;
         Ok(self.apply_value(&callee_val, &eval_args)?)
     }
@@ -1301,5 +1345,56 @@ main! = |argv| {
         )
         .expect("predicate evaluates");
         assert_eq!(res.value, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn roc_tutorial_echo_builtin_runs_with_host_and_denies_pure_sandbox() {
+        let src = r#"
+app [main!] { pf: platform "std" }
+
+main! = |_args| {
+    echo!("Hi there, from inside a Roc app. 🎉\n")
+    Ok({})
+}
+"#;
+        let printed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&printed);
+        let mut host = HostRegistry::empty();
+        host.register("Term", "println", move |_ctx, args| {
+            let s = args
+                .first()
+                .map(ScriptValue::to_interp_string)
+                .unwrap_or_default();
+            sink.lock().expect("lock").push(s);
+            Ok(ScriptValue::Unit)
+        });
+        let out = run_script_main(
+            "main",
+            src,
+            CapabilityProfile::Unrestricted,
+            &host,
+            &ScriptContext::default(),
+            EvalBudget::cli_default(),
+            None,
+        )
+        .expect("tutorial echo! succeeds");
+        assert!(matches!(out.value, ScriptValue::Tag { ref name, .. } if name.as_ref() == "Ok"));
+        assert_eq!(
+            printed.lock().expect("lock").as_slice(),
+            &["Hi there, from inside a Roc app. 🎉\n"]
+        );
+
+        // Pure sandbox with empty host MUST still deny `echo!`.
+        let err = run_script_main(
+            "main",
+            src,
+            CapabilityProfile::Pure,
+            &HostRegistry::empty(),
+            &ScriptContext::default(),
+            EvalBudget::pure_default(),
+            None,
+        )
+        .expect_err("pure sandbox must deny echo!");
+        assert_eq!(err.code(), "ERR_SCRIPT_CAPABILITY_DENIED");
     }
 }

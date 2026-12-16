@@ -104,6 +104,30 @@ pub fn build_cli_host(run_args: Vec<String>) -> HostRegistry {
         Ok(ScriptValue::Bool(io::IsTerminal::is_terminal(&io::stdout())))
     });
 
+    // Stdout.* / Stderr.* (Roc 0.1.0 basic-cli tutorial compatibility)
+    reg.register("Stdout", "line", |_ctx, args| {
+        let line = args.first().map_or(String::new(), script_val_display);
+        println!("{line}");
+        Ok(ScriptValue::ok(ScriptValue::Unit))
+    });
+    reg.register("Stdout", "write", |_ctx, args| {
+        let text = args.first().map_or(String::new(), script_val_display);
+        print!("{text}");
+        let _ = io::stdout().flush();
+        Ok(ScriptValue::ok(ScriptValue::Unit))
+    });
+    reg.register("Stderr", "line", |_ctx, args| {
+        let line = args.first().map_or(String::new(), script_val_display);
+        eprintln!("{line}");
+        Ok(ScriptValue::ok(ScriptValue::Unit))
+    });
+    reg.register("Stderr", "write", |_ctx, args| {
+        let text = args.first().map_or(String::new(), script_val_display);
+        eprint!("{text}");
+        let _ = io::stderr().flush();
+        Ok(ScriptValue::ok(ScriptValue::Unit))
+    });
+
     // Args.*
     let argv_for_all = run_args.clone();
     reg.register("Args", "all", move |_ctx, _args| {
