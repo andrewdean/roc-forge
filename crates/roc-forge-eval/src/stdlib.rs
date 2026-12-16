@@ -47,6 +47,23 @@ pub fn call_value_method(
     match receiver {
         Val::Str(_) => call_str(eval, method, &full_args),
         Val::List(_) => call_list(eval, method, &full_args),
+        Val::Bytes(bs) => match method {
+            "len" => Ok(Val::I64(i64::try_from(bs.len()).unwrap_or(i64::MAX))),
+            "is_empty" => Ok(Val::Bool(bs.is_empty())),
+            "get" => {
+                expect_arity("Bytes.get", &full_args, 2)?;
+                let idx = usize::try_from(full_args[1].as_i64("Bytes.get")?.max(0)).unwrap_or(usize::MAX);
+                Ok(bs.get(idx).map_or_else(
+                    || Val::err(Val::tag("OutOfBounds", Vec::new())),
+                    |&b| Val::ok(Val::U64(u64::from(b))),
+                ))
+            }
+            _ => {
+                let as_list = Val::list(bs.iter().map(|&b| Val::U64(u64::from(b))).collect());
+                full_args[0] = as_list;
+                call_list(eval, method, &full_args)
+            }
+        },
         Val::I64(_) | Val::U64(_) | Val::F64(_) => call_num(method, &full_args),
         Val::Dict(_) => call_dict(eval, method, &full_args),
         Val::Bool(_) => call_bool(method, &full_args),
@@ -126,6 +143,32 @@ fn call_str(eval: &mut Evaluator<'_>, func: &str, args: &[Val]) -> Result<Val, S
                     .ends_with(args[1].as_str("Str.ends_with")?),
             ))
         }
+        "drop_prefix" => {
+            expect_arity("Str.drop_prefix", args, 2)?;
+            let s = args[0].as_str("Str.drop_prefix")?;
+            let prefix = args[1].as_str("Str.drop_prefix")?;
+            Ok(Val::str(s.strip_prefix(prefix).unwrap_or(s)))
+        }
+        "drop_suffix" => {
+            expect_arity("Str.drop_suffix", args, 2)?;
+            let s = args[0].as_str("Str.drop_suffix")?;
+            let suffix = args[1].as_str("Str.drop_suffix")?;
+            Ok(Val::str(s.strip_suffix(suffix).unwrap_or(s)))
+        }
+        "with_prefix" => {
+            expect_arity("Str.with_prefix", args, 2)?;
+            let s = args[0].as_str("Str.with_prefix")?;
+            let prefix = args[1].as_str("Str.with_prefix")?;
+            eval.charge_bytes(s.len() + prefix.len())?;
+            Ok(Val::str(format!("{prefix}{s}")))
+        }
+        "with_suffix" => {
+            expect_arity("Str.with_suffix", args, 2)?;
+            let s = args[0].as_str("Str.with_suffix")?;
+            let suffix = args[1].as_str("Str.with_suffix")?;
+            eval.charge_bytes(s.len() + suffix.len())?;
+            Ok(Val::str(format!("{s}{suffix}")))
+        }
         "concat" => {
             expect_arity("Str.concat", args, 2)?;
             let a = args[0].as_str("Str.concat")?;
@@ -172,11 +215,60 @@ fn call_str(eval: &mut Evaluator<'_>, func: &str, args: &[Val]) -> Result<Val, S
             eval.charge_bytes(replaced.len())?;
             Ok(Val::str(replaced))
         }
+        "replace_first" => {
+            expect_arity("Str.replace_first", args, 3)?;
+            let s = args[0].as_str("Str.replace_first")?;
+            let from = args[1].as_str("Str.replace_first")?;
+            let to = args[2].as_str("Str.replace_first")?;
+            let replaced = s.replacen(from, to, 1);
+            eval.charge_bytes(replaced.len())?;
+            Ok(Val::str(replaced))
+        }
         "to_i64" => {
             expect_arity("Str.to_i64", args, 1)?;
             let s = args[0].as_str("Str.to_i64")?.trim();
             match s.parse::<i64>() {
                 Ok(n) => Ok(Val::ok(Val::I64(n))),
+                Err(_) => Ok(Val::err(Val::tag("InvalidNumStr", Vec::new()))),
+            }
+        }
+        "to_i32" => {
+            expect_arity("Str.to_i32", args, 1)?;
+            let s = args[0].as_str("Str.to_i32")?.trim();
+            match s.parse::<i32>() {
+                Ok(n) => Ok(Val::ok(Val::I64(i64::from(n)))),
+                Err(_) => Ok(Val::err(Val::tag("InvalidNumStr", Vec::new()))),
+            }
+        }
+        "to_u64" => {
+            expect_arity("Str.to_u64", args, 1)?;
+            let s = args[0].as_str("Str.to_u64")?.trim();
+            match s.parse::<u64>() {
+                Ok(n) => Ok(Val::ok(Val::U64(n))),
+                Err(_) => Ok(Val::err(Val::tag("InvalidNumStr", Vec::new()))),
+            }
+        }
+        "to_u32" => {
+            expect_arity("Str.to_u32", args, 1)?;
+            let s = args[0].as_str("Str.to_u32")?.trim();
+            match s.parse::<u32>() {
+                Ok(n) => Ok(Val::ok(Val::U64(u64::from(n)))),
+                Err(_) => Ok(Val::err(Val::tag("InvalidNumStr", Vec::new()))),
+            }
+        }
+        "to_u16" => {
+            expect_arity("Str.to_u16", args, 1)?;
+            let s = args[0].as_str("Str.to_u16")?.trim();
+            match s.parse::<u16>() {
+                Ok(n) => Ok(Val::ok(Val::U64(u64::from(n)))),
+                Err(_) => Ok(Val::err(Val::tag("InvalidNumStr", Vec::new()))),
+            }
+        }
+        "to_u8" => {
+            expect_arity("Str.to_u8", args, 1)?;
+            let s = args[0].as_str("Str.to_u8")?.trim();
+            match s.parse::<u8>() {
+                Ok(n) => Ok(Val::ok(Val::U64(u64::from(n)))),
                 Err(_) => Ok(Val::err(Val::tag("InvalidNumStr", Vec::new()))),
             }
         }
@@ -318,6 +410,20 @@ fn call_list(eval: &mut Evaluator<'_>, func: &str, args: &[Val]) -> Result<Val, 
             let xs = args[0].as_list("List.drop_first")?;
             let n = usize::try_from(args[1].as_i64("List.drop_first")?.max(0)).unwrap_or(0);
             Ok(Val::list(xs.iter().skip(n).cloned().collect()))
+        }
+        "drop_last" => {
+            expect_arity("List.drop_last", args, 2)?;
+            let xs = args[0].as_list("List.drop_last")?;
+            let n = usize::try_from(args[1].as_i64("List.drop_last")?.max(0)).unwrap_or(0);
+            let keep = xs.len().saturating_sub(n);
+            Ok(Val::list(xs.iter().take(keep).cloned().collect()))
+        }
+        "take_last" => {
+            expect_arity("List.take_last", args, 2)?;
+            let xs = args[0].as_list("List.take_last")?;
+            let n = usize::try_from(args[1].as_i64("List.take_last")?.max(0)).unwrap_or(0);
+            let skip = xs.len().saturating_sub(n);
+            Ok(Val::list(xs.iter().skip(skip).cloned().collect()))
         }
         "contains" => {
             expect_arity("List.contains", args, 2)?;

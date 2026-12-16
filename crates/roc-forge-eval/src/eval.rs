@@ -701,7 +701,17 @@ impl<'a> Evaluator<'a> {
                         iter,
                         body,
                     } => {
-                        let items = self.eval_expr(iter, env)?.as_list("for loop")?.to_vec();
+                        let items: Vec<Val> = match self.eval_expr(iter, env)? {
+                            Val::List(xs) => xs.to_vec(),
+                            Val::Bytes(bs) => bs.iter().map(|&b| Val::U64(u64::from(b))).collect(),
+                            other => {
+                                return Err(Flow::Err(ScriptError::TypeMismatch {
+                                    expected: "List or Bytes".to_owned(),
+                                    found: other.type_name().to_owned(),
+                                    context: "for loop".to_owned(),
+                                }));
+                            }
+                        };
                         for item in items {
                             self.charge_step()?;
                             env.push_scope();
@@ -831,12 +841,8 @@ impl<'a> Evaluator<'a> {
                 Ok(call_std_module(self, mod_name.as_ref(), method, &eval_args)?)
             }
             Val::HostModule(mod_name) => {
-                let sv_args = eval_args
-                    .iter()
-                    .map(Val::to_script_value)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let res = self.host.invoke(self.ctx, mod_name.as_ref(), method, &sv_args)?;
-                Ok(Val::from_script_value(&res))
+                let mod_str = mod_name.clone();
+                self.call_host_module(mod_str.as_ref(), method, &eval_args)
             }
             Val::ModuleNs { bindings, .. } => {
                 let target = bindings.get(method).ok_or_else(|| {
@@ -901,12 +907,8 @@ impl<'a> Evaluator<'a> {
         let head = path.first().map_or("", String::as_str);
         if path.len() == 1 {
             if let Some(Val::HostModule(mod_name)) = env.get(head) {
-                let sv_args = args
-                    .iter()
-                    .map(Val::to_script_value)
-                    .collect::<Result<Vec<_>, _>>()?;
-                let res = self.host.invoke(self.ctx, mod_name.as_ref(), member, &sv_args)?;
-                return Ok(Val::from_script_value(&res));
+                let mod_str = mod_name.clone();
+                return self.call_host_module(mod_str.as_ref(), member, args);
             }
             if BUILTIN_PURE_MODULES.contains(&head) {
                 return Ok(call_std_module(self, head, member, args)?);
@@ -914,6 +916,128 @@ impl<'a> Evaluator<'a> {
         }
         let target = Self::resolve_qualified(path, member, env)?;
         Ok(self.apply_value(&target, args)?)
+    }
+
+    /// Dispatches a call into a `HostModule`, supporting evaluator-native higher-order closure
+    /// combinators (`Par.try_map!`, `Par.map!`, `Temp.with_dir!`, `Posix.with_exclusive_lock!`,
+    /// `Supervisor.with_services!`, `Test.run_case!`) while delegating OS effects to `HostRegistry`.
+    fn call_host_module(&mut self, module: &str, func: &str, args: &[Val]) -> FlowResult<Val> {
+        let clean_fn = func.trim_end_matches('!');
+        match (module, clean_fn) {
+            ("Par", "try_map") if args.len() == 2 => {
+                let items = args[0].as_list("Par.try_map")?.to_vec();
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    self.charge_step()?;
+                    match self.apply_value(&args[1], &[item])? {
+                        Val::Tag { name, payload } if name.as_ref() == "Ok" => {
+                            out.push(payload.first().cloned().unwrap_or(Val::Unit));
+                        }
+                        err @ Val::Tag { .. } => return Ok(err),
+                        other => out.push(other),
+                    }
+                }
+                return Ok(Val::ok(Val::list(out)));
+            }
+            ("Par", "map") if args.len() == 2 => {
+                let items = args[0].as_list("Par.map")?.to_vec();
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    self.charge_step()?;
+                    out.push(self.apply_value(&args[1], &[item])?);
+                }
+                return Ok(Val::list(out));
+            }
+            ("Temp", "with_dir") if args.len() == 2 => {
+                let prefix = args[0].to_script_value()?;
+                let created = self.host.invoke(self.ctx, "Temp", "create_dir", &[prefix])?;
+                let dir_sv = match created {
+                    ScriptValue::Tag { name, payload } if name.as_ref() == "Ok" => {
+                        payload.first().cloned().unwrap_or(ScriptValue::Unit)
+                    }
+                    other => return Ok(Val::from_script_value(&other)),
+                };
+                let body_res = self.apply_value(&args[1], &[Val::from_script_value(&dir_sv)]);
+                let _ = self.host.invoke(self.ctx, "Temp", "remove_dir", &[dir_sv]);
+                return Ok(body_res?);
+            }
+            ("Posix", "with_exclusive_lock") if args.len() == 2 => {
+                let lock_path = args[0].to_script_value()?;
+                let acquired =
+                    self.host
+                        .invoke(self.ctx, "Posix", "acquire_lock", &[lock_path])?;
+                let handle_sv = match acquired {
+                    ScriptValue::Tag { name, payload } if name.as_ref() == "Ok" => {
+                        payload.first().cloned().unwrap_or(ScriptValue::Unit)
+                    }
+                    other => return Ok(Val::from_script_value(&other)),
+                };
+                let body_res = self.apply_value(&args[1], &[Val::Unit]);
+                let _ = self
+                    .host
+                    .invoke(self.ctx, "Posix", "release_lock", &[handle_sv]);
+                return Ok(body_res?);
+            }
+            ("Supervisor", "with_services") if args.len() == 2 => {
+                let services_sv = args[0].to_script_value()?;
+                let started =
+                    self.host
+                        .invoke(self.ctx, "Supervisor", "start_services", &[services_sv])?;
+                let handle_sv = match started {
+                    ScriptValue::Tag { name, payload } if name.as_ref() == "Ok" => {
+                        payload.first().cloned().unwrap_or(ScriptValue::Unit)
+                    }
+                    other => return Ok(Val::from_script_value(&other)),
+                };
+                let body_res = self.apply_value(&args[1], &[Val::Unit]);
+                let _ = self
+                    .host
+                    .invoke(self.ctx, "Supervisor", "stop_services", &[handle_sv]);
+                return Ok(body_res?);
+            }
+            ("Test", "run_case") if args.len() == 4 => {
+                let case_name_sv = args[0].to_script_value()?;
+                let filter_sv = args[1].to_script_value()?;
+                let summary_sv = args[3].to_script_value()?;
+                let should_run = self.host.invoke(
+                    self.ctx,
+                    "Test",
+                    "should_run_case",
+                    &[case_name_sv.clone(), filter_sv],
+                )?;
+                if matches!(should_run, ScriptValue::Bool(false)) {
+                    let updated = self
+                        .host
+                        .invoke(self.ctx, "Test", "record_skipped", &[summary_sv])?;
+                    return Ok(Val::from_script_value(&updated));
+                }
+                let start_ms = self
+                    .host
+                    .invoke(self.ctx, "Term", "now_ms", &[])
+                    .unwrap_or(ScriptValue::U64(0));
+                let body_val = self.apply_value(&args[2], &[Val::Unit])?;
+                let end_ms = self
+                    .host
+                    .invoke(self.ctx, "Term", "now_ms", &[])
+                    .unwrap_or(ScriptValue::U64(0));
+                let body_sv = body_val.to_script_value()?;
+                let updated = self.host.invoke(
+                    self.ctx,
+                    "Test",
+                    "record_case",
+                    &[summary_sv, case_name_sv, start_ms, end_ms, body_sv],
+                )?;
+                return Ok(Val::from_script_value(&updated));
+            }
+            _ => {}
+        }
+
+        let sv_args = args
+            .iter()
+            .map(Val::to_script_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        let res = self.host.invoke(self.ctx, module, func, &sv_args)?;
+        Ok(Val::from_script_value(&res))
     }
 
     fn eval_field_access(target: &Val, field: &str) -> FlowResult<Val> {
@@ -1043,6 +1167,8 @@ fn compare_vals(lv: &Val, rv: &Val) -> Result<std::cmp::Ordering, ScriptError> {
     match (lv, rv) {
         (Val::I64(a), Val::I64(b)) => Ok(a.cmp(b)),
         (Val::U64(a), Val::U64(b)) => Ok(a.cmp(b)),
+        (Val::I64(a), Val::U64(b)) => Ok(i128::from(*a).cmp(&i128::from(*b))),
+        (Val::U64(a), Val::I64(b)) => Ok(i128::from(*a).cmp(&i128::from(*b))),
         (Val::Str(a), Val::Str(b)) => Ok(a.cmp(b)),
         (Val::Bool(a), Val::Bool(b)) => Ok(a.cmp(b)),
         (Val::F64(_), _) | (_, Val::F64(_)) => {

@@ -9,11 +9,12 @@ members = [
     "crates/roc-forge-script",
     "crates/roc-forge-eval",
     "crates/roc-forge-wasm",
+    "crates/roc-cli-std",
     "crates/roc-forge-cli",
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"
