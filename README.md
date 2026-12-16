@@ -10,7 +10,7 @@ Zero-dependency multi-target **Roc 0.1.0** transpiler, instant scripting host, s
 
 ---
 
-## Workspace Crates (`v0.4.1`)
+## Workspace Crates (`v0.4.2`)
 
 | Crate | Purpose |
 | :--- | :--- |
@@ -150,8 +150,9 @@ Available `Perf.*` functions: `bench_roc!`, `bench_cmd!`, `http_load!`, `stats!`
 mise run lint
 mise run test
 
-# Install `roc-forge` CLI globally
+# Install `roc-forge` CLI globally (and optionally all 14 standard extensions)
 mise run install
+mise run install-extensions   # or `mise run install-all`
 
 # Transpile a Roc module to JS + TypeScript declarations
 roc-forge build src/Counter.roc --emit=js+dts --out dist/

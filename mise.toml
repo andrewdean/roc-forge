@@ -43,6 +43,15 @@ run = "cargo build --release -p roc-forge-cli"
 description = "Install the roc-forge binary into ~/.cargo/bin for reuse across projects"
 run = "cargo install --path crates/roc-forge-cli --force"
 
+[tasks.install-extensions]
+description = "Install all 14 standard roc-forge-ext-* scripting extensions into ~/.cargo/bin"
+run = "cargo install --path crates/roc-cli-std --force --features full,lakehouse,db-ops"
+
+[tasks.install-all]
+description = "Install roc-forge CLI and all 14 standard scripting extensions into ~/.cargo/bin"
+depends = ["install", "install-extensions"]
+run = "roc-forge ext list"
+
 [tasks.check-wasm32]
 description = "Verify roc-forge-script and roc-forge-eval compile cleanly to wasm32-unknown-unknown (browser playground ready)"
 run = "cargo check --target wasm32-unknown-unknown -p roc-forge-script -p roc-forge-eval"
