@@ -67,7 +67,9 @@ sqlite = ["arrow-ipc", "dep:rusqlite"]
 postgres = ["http", "arrow-ipc", "dep:bytes", "dep:tokio-postgres"]
 valkey = ["http", "dep:redis"]
 kafka = ["http", "arrow-ipc", "dep:rskafka"]
-db-ops = ["sqlite", "postgres", "valkey", "kafka"]
+qdrant = ["http"]
+flight = ["http", "arrow-ipc", "dep:arrow-flight", "dep:bytes", "dep:tokio-stream", "dep:tonic"]
+db-ops = ["sqlite", "postgres", "valkey", "kafka", "qdrant", "flight"]
 script-host = ["dep:roc-forge-script", "dep:roc-forge-eval"]
 full = ["http", "data", "cloud-ops", "script-host"]
 
@@ -87,7 +89,7 @@ sha2 = "0.10"
 # `http` feature
 futures-util = { version = "0.3", optional = true }
 http = { version = "1", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"], optional = true }
 tokio-tungstenite = { version = "0.29", optional = true }
@@ -141,6 +143,11 @@ redis = { version = "0.29", features = ["tokio-comp"], optional = true }
 
 # `kafka` feature (pure-Rust Kafka client)
 rskafka = { version = "0.6", optional = true }
+
+# `flight` feature (Apache Arrow Flight & Flight SQL aligned on Arrow 58)
+arrow-flight = { version = "58", features = ["flight-sql"], optional = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+tonic = { version = "0.14", optional = true }
 
 # `script-host` feature (instant Roc 0.1.0 scripting via roc-forge-eval)
 roc-forge-eval = { path = "../roc-forge-eval", optional = true }
@@ -200,6 +207,16 @@ required-features = ["script-host", "valkey"]
 name = "roc-forge-ext-kafka"
 path = "src/bin/roc_forge_ext_kafka.rs"
 required-features = ["script-host", "kafka"]
+
+[[bin]]
+name = "roc-forge-ext-qdrant"
+path = "src/bin/roc_forge_ext_qdrant.rs"
+required-features = ["script-host", "qdrant"]
+
+[[bin]]
+name = "roc-forge-ext-flight"
+path = "src/bin/roc_forge_ext_flight.rs"
+required-features = ["script-host", "flight"]
 
 [lints]
 workspace = true

@@ -13,14 +13,12 @@ use roc_forge_script::{
     ExtensionFnMeta, ExtensionMeta, HostRegistry, ScriptError, ScriptExtension, ScriptValue,
 };
 
-use crate::datagen::{self, GeneratedAsset, ParquetGenResult};
+use crate::arrow_ipc::arrow_ref_to_sv;
+use crate::datagen::{self, ColSpecDoc, GeneratedAsset, ParquetGenResult, VectorPoint};
 #[cfg(feature = "lakehouse")]
-use crate::{
-    arrow_ipc::arrow_ref_to_sv,
-    lakehouse::{
-        ColumnSchema, DeltaCommitEntry, DeltaWriteSummary, FileWriteSummary, IcebergSnapshotEntry,
-        IcebergWriteSummary, LakehouseSession,
-    },
+use crate::lakehouse::{
+    ColumnSchema, DeltaCommitEntry, DeltaWriteSummary, FileWriteSummary, IcebergSnapshotEntry,
+    IcebergWriteSummary, LakehouseSession, TableSlot,
 };
 
 /// Backwards-compatible alias for [`DataExtension`].
@@ -55,13 +53,36 @@ impl ScriptExtension for DataExtension {
             },
             ExtensionFnMeta {
                 module: "DataGen".to_owned(),
+                function: "generate_ipc".to_owned(),
+                doc: "Generate a deterministic schema-driven Arrow 58 IPC file in parallel (returns ArrowRef)"
+                    .to_owned(),
+            },
+            ExtensionFnMeta {
+                module: "DataGen".to_owned(),
+                function: "generate_vectors".to_owned(),
+                doc: "Generate deterministic L2-normalized embedding points ready for Qdrant.upsert!"
+                    .to_owned(),
+            },
+            ExtensionFnMeta {
+                module: "DataGen".to_owned(),
                 function: "generate_media_corpus".to_owned(),
                 doc: "Generate synthetic PNG/WAV/MP4/PDF/CSV/JSON test media corpus".to_owned(),
+            },
+            ExtensionFnMeta {
+                module: "DataGen".to_owned(),
+                function: "column_specs".to_owned(),
+                doc: "List all supported synthetic column distribution specs and examples".to_owned(),
             },
         ];
 
         #[cfg(feature = "lakehouse")]
         {
+            functions.push(ExtensionFnMeta {
+                module: "DataGen".to_owned(),
+                function: "generate_table".to_owned(),
+                doc: "Generate deterministic Arrow batches in memory and return a Data.* table handle"
+                    .to_owned(),
+            });
             modules.push("Data".to_owned());
             let data_fns: &[(&str, &str)] = &[
                 (
@@ -182,6 +203,21 @@ impl ScriptExtension for DataExtension {
     }
 }
 
+fn parse_col_spec_pairs(arg: Option<&ScriptValue>) -> Vec<(String, String)> {
+    match arg {
+        Some(ScriptValue::List(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                ScriptValue::Tuple(pair) if pair.len() == 2 => {
+                    Some((sv_str(&pair[0]), sv_str(&pair[1])))
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn register_datagen(reg: &mut HostRegistry) {
     reg.register("DataGen", "generate_parquet", |_ctx, args| {
         let out_path = arg_str(args, 0);
@@ -189,18 +225,7 @@ fn register_datagen(reg: &mut HostRegistry) {
         let row_group_size = arg_u64(args, 2);
         let master_seed = arg_u64(args, 3);
         let compression = arg_str(args, 4);
-        let col_specs = match args.get(5) {
-            Some(ScriptValue::List(items)) => items
-                .iter()
-                .filter_map(|item| match item {
-                    ScriptValue::Tuple(pair) if pair.len() == 2 => {
-                        Some((sv_str(&pair[0]), sv_str(&pair[1])))
-                    }
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let col_specs = parse_col_spec_pairs(args.get(5));
         Ok(res_to_sv(
             datagen::generate_parquet(
                 out_path,
@@ -214,17 +239,63 @@ fn register_datagen(reg: &mut HostRegistry) {
         ))
     });
 
+    reg.register("DataGen", "generate_ipc", |_ctx, args| {
+        let out_path = arg_str(args, 0);
+        let total_rows = arg_u64(args, 1);
+        let row_group_size = arg_u64(args, 2);
+        let master_seed = arg_u64(args, 3);
+        let col_specs = parse_col_spec_pairs(args.get(4));
+        Ok(res_to_sv(
+            datagen::generate_ipc(out_path, total_rows, row_group_size, master_seed, col_specs)
+                .map(|r| arrow_ref_to_sv(&r)),
+        ))
+    });
+
+    reg.register("DataGen", "generate_vectors", |_ctx, args| {
+        let count = arg_u64(args, 0);
+        let dim = usize::try_from(arg_u64(args, 1)).unwrap_or(0);
+        let master_seed = arg_u64(args, 2);
+        let prefix = arg_str(args, 3);
+        let pfx = if prefix.is_empty() { "vec" } else { prefix.as_str() };
+        Ok(res_to_sv(
+            datagen::generate_vectors(count, dim, master_seed, pfx)
+                .map(|pts| ScriptValue::list(pts.into_iter().map(vector_point_to_sv).collect())),
+        ))
+    });
+
     reg.register("DataGen", "generate_media_corpus", |_ctx, args| {
         let out_dir = arg_str(args, 0);
         Ok(res_to_sv(datagen::generate_media_corpus(out_dir).map(
             |assets| ScriptValue::list(assets.into_iter().map(asset_to_sv).collect()),
         )))
     });
+
+    reg.register("DataGen", "column_specs", |_ctx, _args| {
+        Ok(ScriptValue::list(
+            datagen::column_specs_catalog()
+                .into_iter()
+                .map(col_spec_doc_to_sv)
+                .collect(),
+        ))
+    });
 }
 
 #[cfg(feature = "lakehouse")]
 #[allow(clippy::too_many_lines)]
 fn register_lakehouse(reg: &mut HostRegistry, session: &LakehouseSession) {
+    // In-memory synthetic table generation directly into a Data.* handle
+    let s = session.clone();
+    reg.register("DataGen", "generate_table", move |_ctx, args| {
+        let total_rows = arg_u64(args, 0);
+        let row_group_size = arg_u64(args, 1);
+        let master_seed = arg_u64(args, 2);
+        let col_specs = parse_col_spec_pairs(args.get(3));
+        let res = datagen::generate_batches(total_rows, row_group_size, master_seed, col_specs)
+            .and_then(|(schema, batches)| s.insert(TableSlot { schema, batches }))
+            .map(ScriptValue::U64);
+        Ok(res_to_sv(res))
+    });
+
     // Readers
     let s = session.clone();
     reg.register("Data", "read_parquet", move |_ctx, args| {
@@ -610,6 +681,32 @@ fn asset_to_sv(a: GeneratedAsset) -> ScriptValue {
     record([
         ("rel_path", ScriptValue::str(a.rel_path)),
         ("bytes", ScriptValue::U64(a.bytes)),
+    ])
+}
+
+fn vector_point_to_sv(p: VectorPoint) -> ScriptValue {
+    record([
+        ("id", ScriptValue::U64(p.id)),
+        (
+            "vector",
+            ScriptValue::list(p.vector.into_iter().map(ScriptValue::F64).collect()),
+        ),
+        (
+            "payload",
+            record([
+                ("label", ScriptValue::str(p.label)),
+                ("bucket", ScriptValue::str(p.bucket)),
+            ]),
+        ),
+    ])
+}
+
+fn col_spec_doc_to_sv(d: ColSpecDoc) -> ScriptValue {
+    record([
+        ("spec", ScriptValue::str(d.spec)),
+        ("arrow_type", ScriptValue::str(d.arrow_type)),
+        ("description", ScriptValue::str(d.description)),
+        ("example", ScriptValue::str(d.example)),
     ])
 }
 

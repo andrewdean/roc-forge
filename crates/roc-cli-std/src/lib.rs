@@ -36,6 +36,8 @@ pub mod datagen;
 pub mod data_ext;
 pub mod datetime;
 pub mod env;
+#[cfg(all(feature = "script-host", feature = "flight"))]
+pub mod flight_ext;
 pub mod fs;
 pub mod hash;
 #[cfg(feature = "http")]
@@ -62,6 +64,8 @@ pub mod posix;
 #[cfg(all(feature = "script-host", feature = "postgres"))]
 pub mod postgres_ext;
 pub mod proc;
+#[cfg(all(feature = "script-host", feature = "qdrant"))]
+pub mod qdrant_ext;
 pub mod regex;
 #[cfg(feature = "script-host")]
 pub mod script_host;
