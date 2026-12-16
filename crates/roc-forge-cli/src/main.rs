@@ -38,7 +38,8 @@ use extension_host::{
 use roc_forge_wasm::WasmCompileMode;
 use scaffold::{InitMode, UiPreset, plan_scaffold, sync_std_package, write_scaffold};
 use script_cli::{
-    ScriptEngine, build_wasm_file, parse_wasm_backend, run_eval_inline, run_eval_script,
+    EvalOutputFormat, ScriptEngine, build_wasm_file, parse_wasm_backend, run_eval_inline,
+    run_eval_script,
     run_eval_tests, run_ext_list, run_repl, run_wasm_script,
 };
 
@@ -168,7 +169,7 @@ enum CliCommand {
         expr: String,
         config_path: Option<PathBuf>,
         ext_policy: ExtensionPolicy,
-        json: bool,
+        output_format: EvalOutputFormat,
         run_args: Vec<String>,
     },
     Repl {
@@ -332,8 +333,8 @@ USAGE:
   roc-forge check   <file.roc|dir> [--emit rs] [--config <roc-forge.toml>]
   roc-forge test    <file.roc|dir> [--emit test|rs] [--engine eval|rs] [--ext <name,...>] [--no-ext] [--int64 number|bigint] [--config <roc-forge.toml>]
   roc-forge run     <file.roc> [--engine eval|wasm|rs] [--ext <name,...>] [--no-ext] [--wasm-backend direct|rust-wasip2] [--fn <name>] [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
-  roc-forge run     -e <expr> [--ext <name,...>] [--no-ext] [--json] [--config <roc-forge.toml>] [-- <args...>]
-  roc-forge eval    <expr> [--ext <name,...>] [--no-ext] [--json] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge run     -e <expr> [--ext <name,...>] [--no-ext] [--json|--output roc|json|yaml|csv|table] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge eval    <expr> [--ext <name,...>] [--no-ext] [--json|--output roc|json|yaml|csv|table] [--config <roc-forge.toml>] [-- <args...>]
   roc-forge repl    [--ext <name,...>] [--no-ext] [--config <roc-forge.toml>]
   roc-forge ext     list | info <name> | enable [--local] <name...> | disable [--local] <name...> | init <name> [dir] [--force] | build [dir] [--features <csv>] [--bin <name>] | install [dir] [--features <csv>] [--bin <name>]
   roc-forge bindgen <file.ts|.d.ts> [--module <Name>] [--from <specifier>] [--out <dir>]
@@ -376,7 +377,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     let mut no_ext = false;
     let mut local_scope = false;
     let mut eval_expr: Option<String> = None;
-    let mut json_output = false;
+    let mut output_format = EvalOutputFormat::Roc;
     let mut features: Option<String> = None;
     let mut ext_bin: Option<String> = None;
     let mut extra_positionals: Vec<String> = Vec::new();
@@ -512,7 +513,19 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
                 eval_expr = Some(next_val("--eval", &mut i)?);
             }
             "--json" => {
-                json_output = true;
+                output_format = EvalOutputFormat::Json;
+            }
+            "-O" | "--output" => {
+                let raw = next_val("--output", &mut i)?;
+                output_format = EvalOutputFormat::parse(&raw).map_err(CliError::Usage)?;
+            }
+            val if val.starts_with("--output=") => {
+                let raw = &val["--output=".len()..];
+                output_format = EvalOutputFormat::parse(raw).map_err(CliError::Usage)?;
+            }
+            val if val.starts_with("-O=") => {
+                let raw = &val["-O=".len()..];
+                output_format = EvalOutputFormat::parse(raw).map_err(CliError::Usage)?;
             }
             "--release" => {
                 release = true;
@@ -593,7 +606,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             expr,
             config_path,
             ext_policy,
-            json: json_output,
+            output_format,
             run_args,
         });
     }
@@ -605,7 +618,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             expr,
             config_path,
             ext_policy,
-            json: json_output,
+            output_format,
             run_args,
         });
     }
@@ -1580,11 +1593,12 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             expr,
             config_path,
             ext_policy,
-            json,
+            output_format,
             run_args,
         } => {
             let config = load_config(Path::new("."), config_path.as_deref())?;
-            let exit_code = run_eval_inline(&expr, &config, &ext_policy, &run_args, json)?;
+            let exit_code =
+                run_eval_inline(&expr, &config, &ext_policy, &run_args, output_format)?;
             if exit_code != 0 {
                 return Err(CliError::RunFailed(exit_code));
             }
@@ -3515,14 +3529,14 @@ main! = |argv| match argv {
             CliCommand::Eval {
                 expr,
                 ext_policy,
-                json,
+                output_format,
                 run_args,
                 ..
             } => {
                 assert_eq!(expr, "x = 21\nx * 2");
                 assert_eq!(ext_policy.cli_exts, vec!["aws", "k8s"]);
                 assert!(!ext_policy.no_defaults);
-                assert!(json);
+                assert_eq!(output_format, EvalOutputFormat::Json);
                 assert_eq!(run_args, vec!["alpha", "beta"]);
             }
             other => panic!("expected Eval, got {other:?}"),
@@ -3535,19 +3549,20 @@ main! = |argv| match argv {
             "--no-ext".to_string(),
             "--ext".to_string(),
             "aws".to_string(),
+            "--output=table".to_string(),
         ])
-        .expect("parse run -e --no-ext");
+        .expect("parse run -e --no-ext --output=table");
         match cmd {
             CliCommand::Eval {
                 expr,
                 ext_policy,
-                json,
+                output_format,
                 ..
             } => {
                 assert_eq!(expr, "1 + 2 == 3");
                 assert_eq!(ext_policy.cli_exts, vec!["aws"]);
                 assert!(ext_policy.no_defaults);
-                assert!(!json);
+                assert_eq!(output_format, EvalOutputFormat::Table);
             }
             other => panic!("expected Eval from run -e, got {other:?}"),
         }

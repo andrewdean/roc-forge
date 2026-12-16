@@ -180,6 +180,141 @@ fn wrap_inline_eval_module(expr_src: &str, auto_imports: &[String]) -> String {
     src
 }
 
+/// Structured output format for `roc-forge eval` and `roc-forge run -e`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EvalOutputFormat {
+    /// Native Roc display representation (default).
+    #[default]
+    Roc,
+    /// Compact JSON (directly pipeable to `NuShell` `from json` or `jq`).
+    Json,
+    /// YAML document output.
+    Yaml,
+    /// RFC-4180 CSV output with header row.
+    Csv,
+    /// `NuShell`-style Unicode box table output.
+    Table,
+}
+
+impl EvalOutputFormat {
+    /// Parses a CLI `--output` / `-O` format specifier (`roc|json|yaml|csv|table`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "roc" => Ok(Self::Roc),
+            "json" => Ok(Self::Json),
+            "yaml" | "yml" => Ok(Self::Yaml),
+            "csv" => Ok(Self::Csv),
+            "table" => Ok(Self::Table),
+            other => Err(format!(
+                "unknown --output format `{other}` (supported: roc, json, yaml, csv, table)"
+            )),
+        }
+    }
+}
+
+/// Formats a [`ScriptValue`] according to [`EvalOutputFormat`], returning `None` when the
+/// value should produce no stdout output (e.g., `Unit` or `Ok({})` in `Roc` mode).
+pub fn format_eval_output(
+    value: &ScriptValue,
+    format: EvalOutputFormat,
+) -> Result<Option<String>, ScriptError> {
+    match format {
+        EvalOutputFormat::Roc => match value {
+            ScriptValue::Unit => Ok(None),
+            ScriptValue::Tag { name, payload }
+                if name.as_ref() == "Ok"
+                    && (payload.is_empty()
+                        || (payload.len() == 1 && matches!(payload[0], ScriptValue::Unit))) =>
+            {
+                Ok(None)
+            }
+            other => Ok(Some(other.to_string())),
+        },
+        EvalOutputFormat::Json => {
+            let rendered = serde_json::to_string(&value.to_json()).map_err(|err| {
+                ScriptError::HostError {
+                    module: "Cli".to_owned(),
+                    function: "json_encode".to_owned(),
+                    message: err.to_string(),
+                }
+            })?;
+            Ok(Some(rendered))
+        }
+        EvalOutputFormat::Yaml => {
+            let rendered = roc_cli_std::yaml::stringify(&value.to_json()).map_err(|msg| {
+                ScriptError::HostError {
+                    module: "Cli".to_owned(),
+                    function: "yaml_encode".to_owned(),
+                    message: msg,
+                }
+            })?;
+            Ok(Some(rendered.trim_end_matches('\n').to_owned()))
+        }
+        EvalOutputFormat::Csv => {
+            let (headers, rows) = script_value_to_table_rows(value);
+            let mut all_rows = Vec::with_capacity(rows.len() + 1);
+            if !headers.is_empty() {
+                all_rows.push(headers);
+            }
+            all_rows.extend(rows);
+            let rendered = roc_cli_std::csv_doc::stringify_rows(&all_rows);
+            Ok(Some(rendered.trim_end_matches('\n').to_owned()))
+        }
+        EvalOutputFormat::Table => {
+            let (headers, rows) = script_value_to_table_rows(value);
+            Ok(Some(roc_cli_std::term::format_box_table(&headers, &rows)))
+        }
+    }
+}
+
+fn sv_plain_cell(v: &ScriptValue) -> String {
+    match v {
+        ScriptValue::Str(s) => s.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn script_value_to_table_rows(value: &ScriptValue) -> (Vec<String>, Vec<Vec<String>>) {
+    match value {
+        ScriptValue::List(items) => {
+            let mut headers = Vec::new();
+            for item in items.iter() {
+                if let ScriptValue::Record(map) = item {
+                    for k in map.keys() {
+                        let key = k.to_string();
+                        if !headers.contains(&key) {
+                            headers.push(key);
+                        }
+                    }
+                }
+            }
+            if headers.is_empty() {
+                let rows: Vec<Vec<String>> =
+                    items.iter().map(|i| vec![sv_plain_cell(i)]).collect();
+                (vec!["value".to_owned()], rows)
+            } else {
+                let rows: Vec<Vec<String>> = items
+                    .iter()
+                    .map(|item| match item {
+                        ScriptValue::Record(map) => headers
+                            .iter()
+                            .map(|h| map.get(h.as_str()).map_or_else(String::new, sv_plain_cell))
+                            .collect(),
+                        other => vec![sv_plain_cell(other)],
+                    })
+                    .collect();
+                (headers, rows)
+            }
+        }
+        ScriptValue::Record(map) => {
+            let headers: Vec<String> = map.keys().map(ToString::to_string).collect();
+            let row: Vec<String> = map.values().map(sv_plain_cell).collect();
+            (headers, vec![row])
+        }
+        other => (vec!["value".to_owned()], vec![vec![sv_plain_cell(other)]]),
+    }
+}
+
 /// Evaluates an inline Roc 0.1.0 one-liner expression or block instantaneously via `roc-forge-eval`.
 ///
 /// Built-in CLI host modules (`Term`, `Fs`, `Env`, `Args`, `Path`, `Hash`, `Stdout`, `Stderr`)
@@ -190,7 +325,7 @@ pub fn run_eval_inline(
     config: &ProjectConfig,
     ext_policy: &ExtensionPolicy,
     run_args: &[String],
-    json_output: bool,
+    output_format: EvalOutputFormat,
 ) -> Result<i32, ScriptError> {
     let loader = FsModuleLoader::new(Path::new("."), &config.include_dirs);
     let mut host = build_cli_host(run_args.to_vec());
@@ -242,32 +377,10 @@ pub fn run_eval_inline(
         return Ok(1);
     }
 
-    if json_output {
-        let rendered = serde_json::to_string(&outcome.value.to_json()).map_err(|err| {
-            ScriptError::HostError {
-                module: "Cli".to_owned(),
-                function: "json_encode".to_owned(),
-                message: err.to_string(),
-            }
-        })?;
+    if let Some(rendered) = format_eval_output(&outcome.value, output_format)? {
         println!("{rendered}");
-        return Ok(0);
     }
-
-    match outcome.value {
-        ScriptValue::Unit => Ok(0),
-        ScriptValue::Tag { name, payload }
-            if name.as_ref() == "Ok"
-                && (payload.is_empty()
-                    || (payload.len() == 1 && matches!(payload[0], ScriptValue::Unit))) =>
-        {
-            Ok(0)
-        }
-        other => {
-            println!("{other}");
-            Ok(0)
-        }
-    }
+    Ok(0)
 }
 
 /// Executes a `.roc` script instantaneously via `roc-forge-eval`.
@@ -776,7 +889,14 @@ mod tests {
         };
 
         // Pure expression + multi-line block
-        let code = run_eval_inline("x = 21\nx * 2", &cfg, &no_ext, &[], false).expect("eval block");
+        let code = run_eval_inline(
+            "x = 21\nx * 2",
+            &cfg,
+            &no_ext,
+            &[],
+            EvalOutputFormat::Roc,
+        )
+        .expect("eval block");
         assert_eq!(code, 0);
 
         // Bound `args` + `--json`
@@ -785,18 +905,59 @@ mod tests {
             &cfg,
             &no_ext,
             &["alpha".to_owned(), "beta".to_owned()],
-            true,
+            EvalOutputFormat::Json,
         )
         .expect("eval args json");
         assert_eq!(code, 0);
 
+        // Structured YAML / CSV / Table formatting
+        let rows = ScriptValue::list(vec![
+            ScriptValue::record(
+                [
+                    (std::sync::Arc::from("desk"), ScriptValue::str("Rates")),
+                    (std::sync::Arc::from("notional"), ScriptValue::I64(100)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ScriptValue::record(
+                [
+                    (std::sync::Arc::from("desk"), ScriptValue::str("Credit")),
+                    (std::sync::Arc::from("notional"), ScriptValue::I64(250)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        ]);
+        let yaml_out = format_eval_output(&rows, EvalOutputFormat::Yaml)
+            .expect("yaml format")
+            .expect("some yaml");
+        assert!(yaml_out.contains("desk: Rates"));
+        let csv_out = format_eval_output(&rows, EvalOutputFormat::Csv)
+            .expect("csv format")
+            .expect("some csv");
+        assert!(csv_out.contains("desk,notional"));
+        assert!(csv_out.contains("Rates,100"));
+        let table_out = format_eval_output(&rows, EvalOutputFormat::Table)
+            .expect("table format")
+            .expect("some table");
+        assert!(table_out.contains("╭"));
+        assert!(table_out.contains("Credit"));
+
         // Explicit `Err(Exit(7))` propagates exit code cleanly
-        let code = run_eval_inline("Err(Exit(7))", &cfg, &no_ext, &[], false).expect("eval exit");
+        let code = run_eval_inline("Err(Exit(7))", &cfg, &no_ext, &[], EvalOutputFormat::Roc)
+            .expect("eval exit");
         assert_eq!(code, 7);
 
         // Un-enabled extension MUST fail closed during verification
-        let err = run_eval_inline("Aws.parse_arn(\"arn:aws:s3:::b/k\")", &cfg, &no_ext, &[], false)
-            .expect_err("un-enabled Aws extension must fail closed");
+        let err = run_eval_inline(
+            "Aws.parse_arn(\"arn:aws:s3:::b/k\")",
+            &cfg,
+            &no_ext,
+            &[],
+            EvalOutputFormat::Roc,
+        )
+        .expect_err("un-enabled Aws extension must fail closed");
         assert!(
             err.to_string().contains("Aws"),
             "unexpected error: {err}"

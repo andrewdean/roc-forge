@@ -54,6 +54,8 @@ pub mod net;
 #[cfg(feature = "script-host")]
 pub mod nix_ext;
 pub mod nix_pkg;
+#[cfg(feature = "script-host")]
+pub mod nu_ext;
 pub mod par;
 pub mod path;
 pub mod posix;

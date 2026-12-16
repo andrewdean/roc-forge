@@ -177,6 +177,11 @@ path = "src/bin/roc_forge_ext_nix.rs"
 required-features = ["script-host"]
 
 [[bin]]
+name = "roc-forge-ext-nu"
+path = "src/bin/roc_forge_ext_nu.rs"
+required-features = ["script-host"]
+
+[[bin]]
 name = "roc-forge-ext-sqlite"
 path = "src/bin/roc_forge_ext_sqlite.rs"
 required-features = ["script-host", "sqlite"]
