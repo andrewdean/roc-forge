@@ -28,6 +28,20 @@ data = [
     "dep:crc32fast",
     "dep:flate2",
 ]
+lakehouse = [
+    "http",
+    "data",
+    "dep:arrow-csv",
+    "dep:arrow-json",
+    "dep:datafusion",
+    "dep:deltalake",
+    "dep:iceberg",
+    "dep:iceberg-catalog-rest",
+    "dep:iceberg-datafusion",
+    "dep:iceberg-storage-opendal",
+    "dep:object_store",
+    "dep:url",
+]
 cedar = [
     "dep:cedar-policy",
     "dep:cedar-policy-formatter",
@@ -78,14 +92,24 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"],
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"], optional = true }
 tokio-tungstenite = { version = "0.29", optional = true }
 
-# `arrow-ipc` / `data` feature (unified Arrow 58 stack aligned with DataFusion 53, Delta 0.32, Iceberg 0.10)
+# `arrow-ipc` / `data` / `lakehouse` feature (unified Arrow 58 stack aligned with DataFusion 53, Delta 0.32, Iceberg 0.10)
 arrow-array = { version = "58", optional = true }
 arrow-cast = { version = "58", optional = true }
+arrow-csv = { version = "58", optional = true }
 arrow-ipc = { version = "58", optional = true }
+arrow-json = { version = "58", optional = true }
 arrow-schema = { version = "58", optional = true }
 crc32fast = { version = "1.4", optional = true }
+datafusion = { version = "53.1", optional = true }
+deltalake = { version = "0.32.3", default-features = false, features = ["datafusion", "s3"], optional = true }
 flate2 = { version = "1.1", optional = true }
+iceberg = { version = "0.10.1", optional = true }
+iceberg-catalog-rest = { version = "0.10.1", optional = true }
+iceberg-datafusion = { version = "0.10.1", optional = true }
+iceberg-storage-opendal = { version = "0.10.1", optional = true }
+object_store = { version = "0.13", features = ["aws", "fs"], optional = true }
 parquet = { version = "58", default-features = false, features = ["arrow", "zstd", "snap"], optional = true }
+url = { version = "2", optional = true }
 
 # `cedar` feature
 cedar-policy = { version = "4.15", optional = true }
@@ -140,7 +164,7 @@ required-features = ["script-host", "cedar"]
 [[bin]]
 name = "roc-forge-ext-data"
 path = "src/bin/roc_forge_ext_data.rs"
-required-features = ["script-host", "data"]
+required-features = ["script-host", "data", "lakehouse"]
 
 [[bin]]
 name = "roc-forge-ext-unix"

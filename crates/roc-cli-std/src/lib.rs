@@ -47,6 +47,8 @@ pub mod k8s;
 pub mod k8s_ext;
 #[cfg(all(feature = "script-host", feature = "kafka"))]
 pub mod kafka_ext;
+#[cfg(feature = "lakehouse")]
+pub mod lakehouse;
 #[cfg(feature = "http")]
 pub mod net;
 #[cfg(feature = "script-host")]
