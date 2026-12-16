@@ -710,7 +710,11 @@ fn call_dict(eval: &mut Evaluator<'_>, func: &str, args: &[Val]) -> Result<Val, 
                     context: "Dict.to_list".to_owned(),
                 });
             };
-            Ok(Val::list(m.values().map(|(k, _)| k.clone()).collect()))
+            Ok(Val::list(
+                m.values()
+                    .map(|(k, v)| Val::tuple(vec![k.clone(), v.clone()]))
+                    .collect(),
+            ))
         }
         _ => Err(ScriptError::UndefinedSymbol {
             name: format!("Dict.{func}"),
