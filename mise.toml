@@ -1,5 +1,6 @@
 [tools]
 "github:roc-lang/roc" = "0.1.0"
+node = "24"
 rust = "stable"
 
 [tasks.check]
