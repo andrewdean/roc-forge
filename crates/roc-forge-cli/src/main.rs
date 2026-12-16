@@ -30,7 +30,10 @@ use roc_forge_hir::{
 };
 use roc_forge_syntax::{ModuleFile, SyntaxError, parse_module};
 use roc_forge_types::{SemanticDiagnostic, TypedModule, check_semantics, typecheck_module};
-use extension_host::{run_ext_build, run_ext_info, run_ext_init, run_ext_install};
+use extension_host::{
+    ExtensionPolicy, run_ext_build, run_ext_disable, run_ext_enable, run_ext_info, run_ext_init,
+    run_ext_install,
+};
 use roc_forge_wasm::WasmCompileMode;
 use scaffold::{InitMode, UiPreset, plan_scaffold, sync_std_package, write_scaffold};
 use script_cli::{
@@ -147,7 +150,7 @@ enum CliCommand {
         engine: Option<ScriptEngine>,
         int64: Option<Int64Mode>,
         config_path: Option<PathBuf>,
-        extensions: Vec<String>,
+        ext_policy: ExtensionPolicy,
     },
     Run {
         input: PathBuf,
@@ -157,25 +160,35 @@ enum CliCommand {
         entry_fn: Option<String>,
         release: bool,
         config_path: Option<PathBuf>,
-        extensions: Vec<String>,
+        ext_policy: ExtensionPolicy,
         run_args: Vec<String>,
     },
     Eval {
         expr: String,
         config_path: Option<PathBuf>,
-        extensions: Vec<String>,
+        ext_policy: ExtensionPolicy,
         json: bool,
         run_args: Vec<String>,
     },
     Repl {
         config_path: Option<PathBuf>,
-        extensions: Vec<String>,
+        ext_policy: ExtensionPolicy,
     },
     ExtList {
         config_path: Option<PathBuf>,
     },
     ExtInfo {
         name: String,
+        config_path: Option<PathBuf>,
+    },
+    ExtEnable {
+        names: Vec<String>,
+        local: bool,
+        config_path: Option<PathBuf>,
+    },
+    ExtDisable {
+        names: Vec<String>,
+        local: bool,
         config_path: Option<PathBuf>,
     },
     ExtInit {
@@ -316,12 +329,12 @@ USAGE:
   roc-forge build   <file.roc|dir> [--out <dir|bin>] [--emit ts|js|js+dts|test|rs] [--wasm] [--wasm-backend direct|rust-wasip2] [--bin] [--release] [--int64 number|bigint] [--sourcemap] [--config <roc-forge.toml>]
   roc-forge watch   <file.roc|dir> [--out <dir>] [--emit ts|js|js+dts|rs] [--check] [--int64 number|bigint] [--sourcemap] [--interval <ms>] [--exec <cmd>] [--notify <url>] [--config <roc-forge.toml>]
   roc-forge check   <file.roc|dir> [--emit rs] [--config <roc-forge.toml>]
-  roc-forge test    <file.roc|dir> [--emit test|rs] [--engine eval|rs] [--ext <name,...>] [--int64 number|bigint] [--config <roc-forge.toml>]
-  roc-forge run     <file.roc> [--engine eval|wasm|rs] [--ext <name,...>] [--wasm-backend direct|rust-wasip2] [--fn <name>] [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
-  roc-forge run     -e <expr> [--ext <name,...>] [--json] [--config <roc-forge.toml>] [-- <args...>]
-  roc-forge eval    <expr> [--ext <name,...>] [--json] [--config <roc-forge.toml>] [-- <args...>]
-  roc-forge repl    [--ext <name,...>] [--config <roc-forge.toml>]
-  roc-forge ext     list | info <name> | init <name> [dir] [--force] | build [dir] [--features <csv>] [--bin <name>] | install [dir] [--features <csv>] [--bin <name>]
+  roc-forge test    <file.roc|dir> [--emit test|rs] [--engine eval|rs] [--ext <name,...>] [--no-ext] [--int64 number|bigint] [--config <roc-forge.toml>]
+  roc-forge run     <file.roc> [--engine eval|wasm|rs] [--ext <name,...>] [--no-ext] [--wasm-backend direct|rust-wasip2] [--fn <name>] [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge run     -e <expr> [--ext <name,...>] [--no-ext] [--json] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge eval    <expr> [--ext <name,...>] [--no-ext] [--json] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge repl    [--ext <name,...>] [--no-ext] [--config <roc-forge.toml>]
+  roc-forge ext     list | info <name> | enable [--local] <name...> | disable [--local] <name...> | init <name> [dir] [--force] | build [dir] [--features <csv>] [--bin <name>] | install [dir] [--features <csv>] [--bin <name>]
   roc-forge bindgen <file.ts|.d.ts> [--module <Name>] [--from <specifier>] [--out <dir>]
 ";
 
@@ -359,6 +372,8 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     let mut entry_fn: Option<String> = None;
     let mut release = false;
     let mut extensions: Vec<String> = Vec::new();
+    let mut no_ext = false;
+    let mut local_scope = false;
     let mut eval_expr: Option<String> = None;
     let mut json_output = false;
     let mut features: Option<String> = None;
@@ -486,6 +501,12 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
                     }
                 }
             }
+            "--no-ext" => {
+                no_ext = true;
+            }
+            "--local" => {
+                local_scope = true;
+            }
             "-e" | "--eval" => {
                 eval_expr = Some(next_val("--eval", &mut i)?);
             }
@@ -556,6 +577,11 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
         });
     }
 
+    let ext_policy = ExtensionPolicy {
+        cli_exts: extensions,
+        no_defaults: no_ext,
+    };
+
     if sub == "eval" {
         let expr = eval_expr
             .or_else(|| input.map(|p| p.to_string_lossy().into_owned()))
@@ -565,7 +591,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
         return Ok(CliCommand::Eval {
             expr,
             config_path,
-            extensions,
+            ext_policy,
             json: json_output,
             run_args,
         });
@@ -577,7 +603,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
         return Ok(CliCommand::Eval {
             expr,
             config_path,
-            extensions,
+            ext_policy,
             json: json_output,
             run_args,
         });
@@ -586,7 +612,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     if sub == "repl" {
         return Ok(CliCommand::Repl {
             config_path,
-            extensions,
+            ext_policy,
         });
     }
 
@@ -602,6 +628,30 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
                     CliError::Usage("`roc-forge ext info` requires an extension <name>".into())
                 })?;
                 Ok(CliCommand::ExtInfo { name, config_path })
+            }
+            "enable" => {
+                if extra_positionals.is_empty() {
+                    return Err(CliError::Usage(
+                        "`roc-forge ext enable` requires one or more extension <name>s".into(),
+                    ));
+                }
+                Ok(CliCommand::ExtEnable {
+                    names: extra_positionals,
+                    local: local_scope,
+                    config_path,
+                })
+            }
+            "disable" => {
+                if extra_positionals.is_empty() {
+                    return Err(CliError::Usage(
+                        "`roc-forge ext disable` requires one or more extension <name>s".into(),
+                    ));
+                }
+                Ok(CliCommand::ExtDisable {
+                    names: extra_positionals,
+                    local: local_scope,
+                    config_path,
+                })
             }
             "init" => {
                 let name = extra_positionals.first().cloned().ok_or_else(|| {
@@ -633,7 +683,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
                 })
             }
             other => Err(CliError::Usage(format!(
-                "unknown `ext` subcommand `{other}` (supported: `list`, `info`, `init`, `build`, `install`)"
+                "unknown `ext` subcommand `{other}` (supported: `list`, `info`, `enable`, `disable`, `init`, `build`, `install`)"
             ))),
         };
     }
@@ -664,7 +714,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             engine,
             int64,
             config_path,
-            extensions,
+            ext_policy,
         }),
         "run" => Ok(CliCommand::Run {
             input,
@@ -674,7 +724,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             entry_fn,
             release,
             config_path,
-            extensions,
+            ext_policy,
             run_args,
         }),
         "bindgen" => Ok(CliCommand::Bindgen {
@@ -1384,13 +1434,13 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             engine,
             int64,
             config_path,
-            extensions,
+            ext_policy,
         } => {
             let mut config = load_config(&input, config_path.as_deref())?;
             if engine == Some(ScriptEngine::Eval) {
                 let int64_mode = int64.unwrap_or(config.int64);
                 let files = collect_roc_files(&input)?;
-                let ok = run_eval_tests(&files, &config, int64_mode, &extensions)?;
+                let ok = run_eval_tests(&files, &config, int64_mode, &ext_policy)?;
                 if !ok {
                     return Err(CliError::TestFailed(1));
                 }
@@ -1488,7 +1538,7 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             entry_fn,
             release,
             config_path,
-            extensions,
+            ext_policy,
             run_args,
         } => {
             let config = load_config(&input, config_path.as_deref())?;
@@ -1501,7 +1551,7 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             });
             match effective_engine {
                 ScriptEngine::Eval => {
-                    let exit_code = run_eval_script(&input, &config, &extensions, &run_args)?;
+                    let exit_code = run_eval_script(&input, &config, &ext_policy, &run_args)?;
                     if exit_code != 0 {
                         return Err(CliError::RunFailed(exit_code));
                     }
@@ -1528,12 +1578,12 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
         CliCommand::Eval {
             expr,
             config_path,
-            extensions,
+            ext_policy,
             json,
             run_args,
         } => {
             let config = load_config(Path::new("."), config_path.as_deref())?;
-            let exit_code = run_eval_inline(&expr, &config, &extensions, &run_args, json)?;
+            let exit_code = run_eval_inline(&expr, &config, &ext_policy, &run_args, json)?;
             if exit_code != 0 {
                 return Err(CliError::RunFailed(exit_code));
             }
@@ -1541,10 +1591,10 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
         }
         CliCommand::Repl {
             config_path,
-            extensions,
+            ext_policy,
         } => {
             let config = load_config(Path::new("."), config_path.as_deref())?;
-            run_repl(&config, &extensions)?;
+            run_repl(&config, &ext_policy)?;
             Ok(())
         }
         CliCommand::ExtList { config_path } => {
@@ -1555,6 +1605,30 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
         CliCommand::ExtInfo { name, config_path } => {
             let config = load_config(Path::new("."), config_path.as_deref())?;
             run_ext_info(&name, &config.extensions)?;
+            Ok(())
+        }
+        CliCommand::ExtEnable {
+            names,
+            local,
+            config_path,
+        } => {
+            let resolved_project_cfg = find_config_path(Path::new("."), config_path.as_deref());
+            let config = load_config(Path::new("."), config_path.as_deref())?;
+            run_ext_enable(
+                &names,
+                local,
+                resolved_project_cfg.as_deref(),
+                &config.extensions,
+            )?;
+            Ok(())
+        }
+        CliCommand::ExtDisable {
+            names,
+            local,
+            config_path,
+        } => {
+            let resolved_project_cfg = find_config_path(Path::new("."), config_path.as_deref());
+            run_ext_disable(&names, local, resolved_project_cfg.as_deref())?;
             Ok(())
         }
         CliCommand::ExtInit { name, dir, force } => {
@@ -3439,13 +3513,14 @@ main! = |argv| match argv {
         match cmd {
             CliCommand::Eval {
                 expr,
-                extensions,
+                ext_policy,
                 json,
                 run_args,
                 ..
             } => {
                 assert_eq!(expr, "x = 21\nx * 2");
-                assert_eq!(extensions, vec!["aws", "k8s"]);
+                assert_eq!(ext_policy.cli_exts, vec!["aws", "k8s"]);
+                assert!(!ext_policy.no_defaults);
                 assert!(json);
                 assert_eq!(run_args, vec!["alpha", "beta"]);
             }
@@ -3456,19 +3531,21 @@ main! = |argv| match argv {
             "run".to_string(),
             "-e".to_string(),
             "1 + 2 == 3".to_string(),
+            "--no-ext".to_string(),
             "--ext".to_string(),
             "aws".to_string(),
         ])
-        .expect("parse run -e");
+        .expect("parse run -e --no-ext");
         match cmd {
             CliCommand::Eval {
                 expr,
-                extensions,
+                ext_policy,
                 json,
                 ..
             } => {
                 assert_eq!(expr, "1 + 2 == 3");
-                assert_eq!(extensions, vec!["aws"]);
+                assert_eq!(ext_policy.cli_exts, vec!["aws"]);
+                assert!(ext_policy.no_defaults);
                 assert!(!json);
             }
             other => panic!("expected Eval from run -e, got {other:?}"),
@@ -3479,6 +3556,32 @@ main! = |argv| match argv {
         match cmd {
             CliCommand::Eval { expr, .. } => assert_eq!(expr, "-5 + 10"),
             other => panic!("expected Eval, got {other:?}"),
+        }
+
+        let cmd = parse_cli(&[
+            "ext".to_string(),
+            "enable".to_string(),
+            "--local".to_string(),
+            "k8s".to_string(),
+            "aws".to_string(),
+        ])
+        .expect("parse ext enable --local");
+        match cmd {
+            CliCommand::ExtEnable { names, local, .. } => {
+                assert_eq!(names, vec!["k8s", "aws"]);
+                assert!(local);
+            }
+            other => panic!("expected ExtEnable, got {other:?}"),
+        }
+
+        let cmd = parse_cli(&["ext".to_string(), "disable".to_string(), "aws".to_string()])
+            .expect("parse ext disable");
+        match cmd {
+            CliCommand::ExtDisable { names, local, .. } => {
+                assert_eq!(names, vec!["aws"]);
+                assert!(!local);
+            }
+            other => panic!("expected ExtDisable, got {other:?}"),
         }
     }
 }

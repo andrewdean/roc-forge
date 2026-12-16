@@ -16,7 +16,8 @@ use roc_forge_script::{
 use roc_forge_wasm::{WasmCompileMode, WasmScriptEngine, compile_wasm};
 
 use crate::extension_host::{
-    StdioExtensionClient, discover_installed_extensions, load_enabled_extensions,
+    ExtensionPolicy, LazyExtensionClient, discover_installed_extensions, env_enabled_extensions,
+    load_enabled_extensions, load_global_extensions_config,
 };
 
 /// Built-in CLI host modules automatically imported in `roc-forge eval` and `roc-forge repl`.
@@ -283,7 +284,7 @@ fn script_val_display(val: &ScriptValue) -> String {
     }
 }
 
-fn collect_auto_imports(ext_clients: &[StdioExtensionClient]) -> Vec<String> {
+fn collect_auto_imports(ext_clients: &[LazyExtensionClient]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut modules = Vec::new();
     for &m in BUILTIN_CLI_MODULES {
@@ -368,13 +369,13 @@ fn wrap_inline_eval_module(expr_src: &str, auto_imports: &[String]) -> String {
 pub fn run_eval_inline(
     expr_src: &str,
     config: &ProjectConfig,
-    cli_exts: &[String],
+    ext_policy: &ExtensionPolicy,
     run_args: &[String],
     json_output: bool,
 ) -> Result<i32, ScriptError> {
     let loader = FsModuleLoader::new(Path::new("."), &config.include_dirs);
     let mut host = build_cli_host(run_args.to_vec());
-    let ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
+    let ext_clients = load_enabled_extensions(ext_policy, &config.extensions, &mut host)?;
     let auto_imports = collect_auto_imports(&ext_clients);
     let wrapped = wrap_inline_eval_module(expr_src, &auto_imports);
 
@@ -445,7 +446,7 @@ pub fn run_eval_inline(
 pub fn run_eval_script(
     input: &Path,
     config: &ProjectConfig,
-    cli_exts: &[String],
+    ext_policy: &ExtensionPolicy,
     run_args: &[String],
 ) -> Result<i32, ScriptError> {
     let source = fs::read_to_string(input).map_err(|err| ScriptError::HostError {
@@ -465,7 +466,7 @@ pub fn run_eval_script(
         .to_path_buf();
     let loader = FsModuleLoader::new(&base_dir, &config.include_dirs);
     let mut host = build_cli_host(run_args.to_vec());
-    let _ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
+    let _ext_clients = load_enabled_extensions(ext_policy, &config.extensions, &mut host)?;
     let ctx = ScriptContext {
         argv: run_args.to_vec(),
         ..ScriptContext::default()
@@ -536,10 +537,10 @@ pub fn run_eval_tests(
     files: &[PathBuf],
     config: &ProjectConfig,
     int64_mode: Int64Mode,
-    cli_exts: &[String],
+    ext_policy: &ExtensionPolicy,
 ) -> Result<bool, ScriptError> {
     let mut host = build_cli_host(Vec::new());
-    let _ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
+    let _ext_clients = load_enabled_extensions(ext_policy, &config.extensions, &mut host)?;
     let ctx = ScriptContext::default();
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;
@@ -747,9 +748,9 @@ fn parse_cli_scalar(raw: &str) -> ScriptValue {
 }
 
 /// Runs an interactive Roc 0.1.0 REPL loop on stdin/stdout.
-pub fn run_repl(config: &ProjectConfig, cli_exts: &[String]) -> Result<(), ScriptError> {
+pub fn run_repl(config: &ProjectConfig, ext_policy: &ExtensionPolicy) -> Result<(), ScriptError> {
     let mut host = build_cli_host(Vec::new());
-    let ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
+    let ext_clients = load_enabled_extensions(ext_policy, &config.extensions, &mut host)?;
     let auto_imports = collect_auto_imports(&ext_clients);
     let mut repl = ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Unrestricted)
         .with_auto_imports(auto_imports);
@@ -810,8 +811,9 @@ pub fn run_repl(config: &ProjectConfig, cli_exts: &[String]) -> Result<(), Scrip
                 } else {
                     for c in &ext_clients {
                         let m = c.meta();
+                        let state = if c.is_running() { "running" } else { "standby" };
                         println!(
-                            "  {} v{} — modules=[{}] ({} functions)",
+                            "  {} v{} [{state}] — modules=[{}] ({} functions)",
                             m.name,
                             m.version,
                             m.modules.join(", "),
@@ -857,7 +859,7 @@ pub fn run_repl(config: &ProjectConfig, cli_exts: &[String]) -> Result<(), Scrip
     Ok(())
 }
 
-/// Lists all discovered `roc-forge-ext-*` plugins on `$PATH` / `$HOME/.cargo/bin` / `roc-forge.toml`.
+/// Lists all discovered `roc-forge-ext-*` plugins on `$PATH` / `$HOME/.cargo/bin` / config files.
 pub fn run_ext_list(config: &ProjectConfig) {
     let discovered = discover_installed_extensions(&config.extensions);
     if discovered.is_empty() {
@@ -866,12 +868,24 @@ pub fn run_ext_list(config: &ProjectConfig) {
         );
         return;
     }
+    let global_cfg = load_global_extensions_config();
+    let env_exts = env_enabled_extensions();
     println!("Installed roc-forge extensions ({}):", discovered.len());
     for ext in discovered {
-        let enabled_mark = if config.extensions.enabled.iter().any(|e| e == &ext.name) {
-            " [enabled in roc-forge.toml]"
+        let mut sources = Vec::new();
+        if global_cfg.enabled.iter().any(|e| e == &ext.name) {
+            sources.push("global");
+        }
+        if config.extensions.enabled.iter().any(|e| e == &ext.name) {
+            sources.push("roc-forge.toml");
+        }
+        if env_exts.iter().any(|e| e == &ext.name) {
+            sources.push("ROC_FORGE_EXT");
+        }
+        let enabled_mark = if sources.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(" [enabled: {}]", sources.join(", "))
         };
         match ext.manifest {
             Ok(meta) => {
@@ -919,16 +933,20 @@ mod tests {
     #[test]
     fn run_eval_inline_handles_pure_blocks_args_and_fail_closed_extensions() {
         let cfg = ProjectConfig::default();
+        let no_ext = ExtensionPolicy {
+            cli_exts: Vec::new(),
+            no_defaults: true,
+        };
 
         // Pure expression + multi-line block
-        let code = run_eval_inline("x = 21\nx * 2", &cfg, &[], &[], false).expect("eval block");
+        let code = run_eval_inline("x = 21\nx * 2", &cfg, &no_ext, &[], false).expect("eval block");
         assert_eq!(code, 0);
 
         // Bound `args` + `--json`
         let code = run_eval_inline(
             "args.len()",
             &cfg,
-            &[],
+            &no_ext,
             &["alpha".to_owned(), "beta".to_owned()],
             true,
         )
@@ -936,11 +954,11 @@ mod tests {
         assert_eq!(code, 0);
 
         // Explicit `Err(Exit(7))` propagates exit code cleanly
-        let code = run_eval_inline("Err(Exit(7))", &cfg, &[], &[], false).expect("eval exit");
+        let code = run_eval_inline("Err(Exit(7))", &cfg, &no_ext, &[], false).expect("eval exit");
         assert_eq!(code, 7);
 
         // Un-enabled extension MUST fail closed during verification
-        let err = run_eval_inline("Aws.parse_arn(\"arn:aws:s3:::b/k\")", &cfg, &[], &[], false)
+        let err = run_eval_inline("Aws.parse_arn(\"arn:aws:s3:::b/k\")", &cfg, &no_ext, &[], false)
             .expect_err("un-enabled Aws extension must fail closed");
         assert!(
             err.to_string().contains("Aws"),
