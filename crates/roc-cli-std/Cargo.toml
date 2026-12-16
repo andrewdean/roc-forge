@@ -49,6 +49,11 @@ aws = [
     "dep:aws-sdk-sts",
 ]
 cloud-ops = ["cedar", "k8s", "aws"]
+sqlite = ["arrow-ipc", "dep:rusqlite"]
+postgres = ["http", "arrow-ipc", "dep:bytes", "dep:tokio-postgres"]
+valkey = ["http", "dep:redis"]
+kafka = ["http", "arrow-ipc", "dep:rskafka"]
+db-ops = ["sqlite", "postgres", "valkey", "kafka"]
 script-host = ["dep:roc-forge-script", "dep:roc-forge-eval"]
 full = ["http", "data", "cloud-ops", "script-host"]
 
@@ -100,6 +105,19 @@ aws-sdk-s3 = { version = "1", optional = true }
 aws-sdk-secretsmanager = { version = "1", optional = true }
 aws-sdk-sts = { version = "1", optional = true }
 
+# `sqlite` feature
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+
+# `postgres` feature
+bytes = { version = "1", optional = true }
+tokio-postgres = { version = "0.7", optional = true }
+
+# `valkey` feature (Valkey & Redis RESP2/RESP3)
+redis = { version = "0.29", features = ["tokio-comp"], optional = true }
+
+# `kafka` feature (pure-Rust Kafka client)
+rskafka = { version = "0.6", optional = true }
+
 # `script-host` feature (instant Roc 0.1.0 scripting via roc-forge-eval)
 roc-forge-eval = { path = "../roc-forge-eval", optional = true }
 roc-forge-script = { path = "../roc-forge-script", features = ["stdio-server"], optional = true }
@@ -133,6 +151,26 @@ required-features = ["script-host"]
 name = "roc-forge-ext-nix"
 path = "src/bin/roc_forge_ext_nix.rs"
 required-features = ["script-host"]
+
+[[bin]]
+name = "roc-forge-ext-sqlite"
+path = "src/bin/roc_forge_ext_sqlite.rs"
+required-features = ["script-host", "sqlite"]
+
+[[bin]]
+name = "roc-forge-ext-postgres"
+path = "src/bin/roc_forge_ext_postgres.rs"
+required-features = ["script-host", "postgres"]
+
+[[bin]]
+name = "roc-forge-ext-valkey"
+path = "src/bin/roc_forge_ext_valkey.rs"
+required-features = ["script-host", "valkey"]
+
+[[bin]]
+name = "roc-forge-ext-kafka"
+path = "src/bin/roc_forge_ext_kafka.rs"
+required-features = ["script-host", "kafka"]
 
 [lints]
 workspace = true

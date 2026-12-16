@@ -45,6 +45,8 @@ pub mod json_doc;
 pub mod k8s;
 #[cfg(all(feature = "script-host", feature = "k8s"))]
 pub mod k8s_ext;
+#[cfg(all(feature = "script-host", feature = "kafka"))]
+pub mod kafka_ext;
 #[cfg(feature = "http")]
 pub mod net;
 #[cfg(feature = "script-host")]
@@ -53,10 +55,14 @@ pub mod nix_pkg;
 pub mod par;
 pub mod path;
 pub mod posix;
+#[cfg(all(feature = "script-host", feature = "postgres"))]
+pub mod postgres_ext;
 pub mod proc;
 pub mod regex;
 #[cfg(feature = "script-host")]
 pub mod script_host;
+#[cfg(all(feature = "script-host", feature = "sqlite"))]
+pub mod sqlite_ext;
 #[cfg(feature = "http")]
 pub mod supervisor;
 pub mod temp;
@@ -64,6 +70,8 @@ pub mod term;
 pub mod test_runner;
 #[cfg(feature = "script-host")]
 pub mod unix_ext;
+#[cfg(all(feature = "script-host", feature = "valkey"))]
+pub mod valkey_ext;
 pub mod wire;
 #[cfg(feature = "http")]
 pub mod ws;
