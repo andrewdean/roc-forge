@@ -226,5 +226,13 @@ name = "roc-forge-ext-flight"
 path = "src/bin/roc_forge_ext_flight.rs"
 required-features = ["script-host", "flight"]
 
+[dev-dependencies]
+criterion = "0.7"
+
+[[bench]]
+name = "datagen_and_eval"
+harness = false
+required-features = ["data", "script-host"]
+
 [lints]
 workspace = true

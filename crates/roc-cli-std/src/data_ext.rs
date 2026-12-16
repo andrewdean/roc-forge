@@ -50,7 +50,9 @@ impl DataExtension {
 
 impl ScriptExtension for DataExtension {
     fn meta(&self) -> ExtensionMeta {
+        #[cfg_attr(not(feature = "lakehouse"), allow(unused_mut))]
         let mut modules = vec!["DataGen".to_owned()];
+        #[cfg_attr(not(feature = "lakehouse"), allow(unused_mut))]
         let mut functions = vec![
             ExtensionFnMeta {
                 module: "DataGen".to_owned(),
