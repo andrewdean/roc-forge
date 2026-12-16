@@ -41,3 +41,69 @@ pub fn fail(msg: String) {
         eprintln!("FAIL: {msg}");
     }
 }
+
+/// Renders headers and rows as a crisp NuShell-style Unicode box table.
+pub fn format_box_table(headers: &[String], rows: &[Vec<String>]) -> String {
+    if headers.is_empty() {
+        return "(empty table)".to_owned();
+    }
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for row in rows {
+        for (idx, cell) in row.iter().enumerate() {
+            if let Some(w) = widths.get_mut(idx) {
+                let cell_len = cell.chars().count().min(60);
+                if cell_len > *w {
+                    *w = cell_len;
+                }
+            }
+        }
+    }
+
+    let make_border = |left: char, mid: char, right: char| -> String {
+        let mut line = String::new();
+        line.push(left);
+        for (idx, w) in widths.iter().enumerate() {
+            if idx > 0 {
+                line.push(mid);
+            }
+            for _ in 0..(*w + 2) {
+                line.push('─');
+            }
+        }
+        line.push(right);
+        line
+    };
+
+    let format_row = |cells: &[String]| -> String {
+        let mut line = String::from("│");
+        for (idx, w) in widths.iter().enumerate() {
+            let raw = cells.get(idx).map_or("", String::as_str);
+            let clean = raw.replace(['\n', '\r'], " ");
+            let truncated = if clean.chars().count() > 60 {
+                let mut s: String = clean.chars().take(59).collect();
+                s.push('…');
+                s
+            } else {
+                clean
+            };
+            let pad = w.saturating_sub(truncated.chars().count());
+            line.push(' ');
+            line.push_str(&truncated);
+            for _ in 0..pad {
+                line.push(' ');
+            }
+            line.push_str(" │");
+        }
+        line
+    };
+
+    let mut out = Vec::with_capacity(rows.len() + 4);
+    out.push(make_border('╭', '┬', '╮'));
+    out.push(format_row(headers));
+    out.push(make_border('├', '┼', '┤'));
+    for row in rows {
+        out.push(format_row(row));
+    }
+    out.push(make_border('╰', '┴', '╯'));
+    out.join("\n")
+}

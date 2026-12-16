@@ -16,9 +16,14 @@ http = [
     "dep:tokio-tungstenite",
     "dep:futures-util",
 ]
-data = [
+arrow-ipc = [
     "dep:arrow-array",
+    "dep:arrow-cast",
+    "dep:arrow-ipc",
     "dep:arrow-schema",
+]
+data = [
+    "arrow-ipc",
     "dep:parquet",
     "dep:crc32fast",
     "dep:flate2",
@@ -31,7 +36,6 @@ k8s = [
     "http",
     "dep:kube",
     "dep:k8s-openapi",
-    "dep:serde_yaml",
 ]
 aws = [
     "http",
@@ -52,11 +56,13 @@ full = ["http", "data", "cloud-ops", "script-host"]
 # Core (always enabled)
 base64 = "0.22"
 hmac = "0.12"
+jiff = "0.2"
 nix = { version = "0.29", features = ["feature", "fs", "hostname", "process", "resource", "signal", "term", "user"] }
 rayon = "1.10"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
 sha2 = "0.10"
 
 # `http` feature
@@ -67,12 +73,14 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"],
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"], optional = true }
 tokio-tungstenite = { version = "0.29", optional = true }
 
-# `data` feature
-arrow-array = { version = "60", optional = true }
-arrow-schema = { version = "60", optional = true }
+# `arrow-ipc` / `data` feature (unified Arrow 58 stack aligned with DataFusion 53, Delta 0.32, Iceberg 0.10)
+arrow-array = { version = "58", optional = true }
+arrow-cast = { version = "58", optional = true }
+arrow-ipc = { version = "58", optional = true }
+arrow-schema = { version = "58", optional = true }
 crc32fast = { version = "1.4", optional = true }
 flate2 = { version = "1.1", optional = true }
-parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap"], optional = true }
+parquet = { version = "58", default-features = false, features = ["arrow", "zstd", "snap"], optional = true }
 
 # `cedar` feature
 cedar-policy = { version = "4.15", optional = true }
@@ -81,7 +89,6 @@ cedar-policy-formatter = { version = "4.15", optional = true }
 # `k8s` feature
 k8s-openapi = { version = "0.27", features = ["latest"], optional = true }
 kube = { version = "3.1", default-features = false, features = ["client", "config", "rustls-tls", "ws"], optional = true }
-serde_yaml = { version = "0.9", optional = true }
 
 # `aws` feature
 aws-config = { version = "1.8", features = ["behavior-version-latest"], optional = true }

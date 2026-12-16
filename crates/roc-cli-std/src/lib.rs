@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 
 pub mod args;
+#[cfg(feature = "arrow-ipc")]
+pub mod arrow_ipc;
 pub mod assert;
 #[cfg(feature = "aws")]
 pub mod aws;
@@ -27,10 +29,12 @@ pub mod bench;
 pub mod cedar;
 #[cfg(all(feature = "script-host", feature = "cedar"))]
 pub mod cedar_ext;
+pub mod csv_doc;
 #[cfg(feature = "data")]
 pub mod datagen;
 #[cfg(all(feature = "script-host", feature = "data"))]
 pub mod data_ext;
+pub mod datetime;
 pub mod env;
 pub mod fs;
 pub mod hash;
@@ -63,6 +67,7 @@ pub mod unix_ext;
 pub mod wire;
 #[cfg(feature = "http")]
 pub mod ws;
+pub mod yaml;
 
 #[cfg(feature = "http")]
 pub(crate) fn runtime() -> &'static Runtime {

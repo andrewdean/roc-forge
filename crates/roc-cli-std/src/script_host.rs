@@ -24,8 +24,8 @@ use roc_forge_script::{
 pub use roc_forge_script::serve_extension_stdio;
 
 use crate::{
-    args, assert as cli_assert, env as cli_env, fs as cli_fs, hash, json_doc, par,
-    path as cli_path, posix, proc as cli_proc, regex, term, test_runner, wire,
+    args, assert as cli_assert, csv_doc, datetime, env as cli_env, fs as cli_fs, hash, json_doc,
+    par, path as cli_path, posix, proc as cli_proc, regex, term, test_runner, wire, yaml,
 };
 
 #[cfg(feature = "http")]
@@ -40,6 +40,8 @@ pub const BUILTIN_CLI_MODULES: &[&str] = &[
     "Args",
     "Assert",
     "Bench",
+    "Csv",
+    "DateTime",
     "Env",
     "Fs",
     "Hash",
@@ -59,6 +61,7 @@ pub const BUILTIN_CLI_MODULES: &[&str] = &[
     "Time",
     "Wire",
     "Ws",
+    "Yaml",
 ];
 
 /// Capability policy governing what a `roc-cli-std` script host may access.
@@ -126,6 +129,8 @@ pub fn register_cli_host(reg: &mut HostRegistry, policy: CliHostPolicy) {
     register_term_and_stdio(reg, &policy);
     register_args(reg, &policy);
     register_assert(reg);
+    register_csv_and_yaml(reg);
+    register_datetime(reg);
     register_env(reg);
     register_fs(reg, &policy);
     register_hash(reg);
@@ -255,6 +260,26 @@ fn register_term_and_stdio(reg: &mut HostRegistry, policy: &CliHostPolicy) {
     });
     reg.register("Term", "sleep_ms", |_ctx, vals| {
         term::sleep_ms(arg_u64(vals, 0));
+        Ok(ScriptValue::Unit)
+    });
+    reg.register("Term", "format_table", |_ctx, vals| {
+        let rendered = vals
+            .first()
+            .map_or_else(|| "(empty table)".to_owned(), format_script_value_table);
+        Ok(ScriptValue::str(rendered))
+    });
+    let table_cap = policy.stdout_capture.clone();
+    reg.register("Term", "table", move |_ctx, vals| {
+        let rendered = vals
+            .first()
+            .map_or_else(|| "(empty table)".to_owned(), format_script_value_table);
+        if let Some(buf) = &table_cap {
+            if let Ok(mut guard) = buf.lock() {
+                guard.push(rendered);
+            }
+        } else {
+            println!("{rendered}");
+        }
         Ok(ScriptValue::Unit)
     });
 
@@ -399,6 +424,268 @@ fn register_assert(reg: &mut HostRegistry) {
             arg_str(vals, 2),
         )))
     });
+}
+
+fn register_csv_and_yaml(reg: &mut HostRegistry) {
+    // Yaml.*
+    reg.register("Yaml", "parse", |_ctx, vals| {
+        Ok(res_to_sv(
+            yaml::parse(arg_str(vals, 0)).map(|v| ScriptValue::from_json(&v)),
+        ))
+    });
+    reg.register("Yaml", "parse_all", |_ctx, vals| {
+        Ok(res_to_sv(yaml::parse_all(arg_str(vals, 0)).map(|docs| {
+            ScriptValue::list(docs.iter().map(ScriptValue::from_json).collect())
+        })))
+    });
+    reg.register("Yaml", "stringify", |_ctx, vals| {
+        let val = vals.first().unwrap_or(&ScriptValue::Unit).to_json();
+        Ok(res_to_sv(yaml::stringify(&val).map(ScriptValue::str)))
+    });
+
+    // Csv.*
+    reg.register("Csv", "parse", |_ctx, vals| {
+        let raw = arg_str(vals, 0);
+        Ok(res_to_sv(csv_doc::parse_records(&raw).map(|rows| {
+            let list = rows
+                .into_iter()
+                .map(|m| {
+                    let rec: BTreeMap<Arc<str>, ScriptValue> = m
+                        .into_iter()
+                        .map(|(k, v)| (Arc::from(k), ScriptValue::str(v)))
+                        .collect();
+                    ScriptValue::record(rec)
+                })
+                .collect();
+            ScriptValue::list(list)
+        })))
+    });
+    reg.register("Csv", "parse_rows", |_ctx, vals| {
+        let raw = arg_str(vals, 0);
+        Ok(res_to_sv(csv_doc::parse_rows(&raw).map(|rows| {
+            ScriptValue::list(rows.into_iter().map(str_list).collect())
+        })))
+    });
+    reg.register("Csv", "stringify", |_ctx, vals| {
+        let rendered = vals
+            .first()
+            .map_or_else(String::new, stringify_script_value_csv);
+        Ok(ScriptValue::str(rendered))
+    });
+}
+
+fn register_datetime(reg: &mut HostRegistry) {
+    reg.register("DateTime", "now_utc", |_ctx, _vals| {
+        Ok(ScriptValue::str(datetime::now_utc(())))
+    });
+    reg.register("DateTime", "now_in", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::now_in(arg_str(vals, 0)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "today", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::today(arg_str(vals, 0)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "parse", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::parse(arg_str(vals, 0)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "parse_fmt", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::parse_fmt(arg_str(vals, 0), arg_str(vals, 1)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "in_tz", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::in_tz(arg_str(vals, 0), arg_str(vals, 1)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "format", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::format(arg_str(vals, 0), arg_str(vals, 1)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "components", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::components(arg_str(vals, 0), arg_str(vals, 1)).map(|c| {
+                record([
+                    ("year", ScriptValue::I64(c.year)),
+                    ("month", ScriptValue::U64(c.month)),
+                    ("day", ScriptValue::U64(c.day)),
+                    ("hour", ScriptValue::U64(c.hour)),
+                    ("minute", ScriptValue::U64(c.minute)),
+                    ("second", ScriptValue::U64(c.second)),
+                    ("weekday", ScriptValue::str(c.weekday)),
+                    ("weekday_num", ScriptValue::U64(c.weekday_num)),
+                    ("day_of_year", ScriptValue::U64(c.day_of_year)),
+                    ("quarter", ScriptValue::U64(c.quarter)),
+                    ("is_leap_year", ScriptValue::Bool(c.is_leap_year)),
+                    ("offset_secs", ScriptValue::I64(c.offset_secs)),
+                    ("tz", ScriptValue::str(c.tz)),
+                    ("iso", ScriptValue::str(c.iso)),
+                ])
+            }),
+        ))
+    });
+    reg.register("DateTime", "add_days", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::add_days(arg_str(vals, 0), arg_i64(vals, 1)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "add_months", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::add_months(arg_str(vals, 0), arg_i64(vals, 1)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "add_years", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::add_years(arg_str(vals, 0), arg_i64(vals, 1)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "add_seconds", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::add_seconds(arg_str(vals, 0), arg_i64(vals, 1)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "diff_days", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::diff_days(arg_str(vals, 0), arg_str(vals, 1)).map(ScriptValue::I64),
+        ))
+    });
+    reg.register("DateTime", "diff_seconds", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::diff_seconds(arg_str(vals, 0), arg_str(vals, 1)).map(ScriptValue::I64),
+        ))
+    });
+    reg.register("DateTime", "start_of_month", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::start_of_month(arg_str(vals, 0)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "end_of_month", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::end_of_month(arg_str(vals, 0)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "start_of_quarter", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::start_of_quarter(arg_str(vals, 0)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "end_of_quarter", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::end_of_quarter(arg_str(vals, 0)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "is_weekend", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::is_weekend(arg_str(vals, 0)).map(ScriptValue::Bool),
+        ))
+    });
+    reg.register("DateTime", "add_business_days", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::add_business_days(arg_str(vals, 0), arg_i64(vals, 1)).map(ScriptValue::str),
+        ))
+    });
+    reg.register("DateTime", "days_in_month", |_ctx, vals| {
+        Ok(res_to_sv(
+            datetime::days_in_month(arg_i64(vals, 0), arg_i64(vals, 1)).map(ScriptValue::U64),
+        ))
+    });
+    reg.register("DateTime", "is_leap_year", |_ctx, vals| {
+        Ok(ScriptValue::Bool(datetime::is_leap_year(arg_i64(vals, 0))))
+    });
+}
+
+fn format_script_value_table(val: &ScriptValue) -> String {
+    match val {
+        ScriptValue::List(items) if !items.is_empty() => {
+            if let ScriptValue::Record(_) = &items[0] {
+                let mut headers: Vec<String> = Vec::new();
+                for item in items.iter() {
+                    if let ScriptValue::Record(map) = item {
+                        for k in map.keys() {
+                            let ks = k.to_string();
+                            if !headers.contains(&ks) {
+                                headers.push(ks);
+                            }
+                        }
+                    }
+                }
+                let rows: Vec<Vec<String>> = items
+                    .iter()
+                    .map(|item| match item {
+                        ScriptValue::Record(map) => headers
+                            .iter()
+                            .map(|h| map.get(h.as_str()).map_or_else(String::new, sv_to_string))
+                            .collect(),
+                        other => vec![sv_to_string(other)],
+                    })
+                    .collect();
+                term::format_box_table(&headers, &rows)
+            } else {
+                let headers = vec!["value".to_owned()];
+                let rows: Vec<Vec<String>> = items.iter().map(|i| vec![sv_to_string(i)]).collect();
+                term::format_box_table(&headers, &rows)
+            }
+        }
+        ScriptValue::Record(map) => {
+            let headers = vec!["key".to_owned(), "value".to_owned()];
+            let rows: Vec<Vec<String>> = map
+                .iter()
+                .map(|(k, v)| vec![k.to_string(), sv_to_string(v)])
+                .collect();
+            term::format_box_table(&headers, &rows)
+        }
+        other => sv_to_string(other),
+    }
+}
+
+fn stringify_script_value_csv(val: &ScriptValue) -> String {
+    let ScriptValue::List(items) = val else {
+        return String::new();
+    };
+    if items.is_empty() {
+        return String::new();
+    }
+    if let ScriptValue::Record(_) = &items[0] {
+        let mut headers: Vec<String> = Vec::new();
+        for item in items.iter() {
+            if let ScriptValue::Record(map) = item {
+                for k in map.keys() {
+                    let ks = k.to_string();
+                    if !headers.contains(&ks) {
+                        headers.push(ks);
+                    }
+                }
+            }
+        }
+        let mut all_rows = Vec::with_capacity(items.len() + 1);
+        all_rows.push(headers.clone());
+        for item in items.iter() {
+            if let ScriptValue::Record(map) = item {
+                all_rows.push(
+                    headers
+                        .iter()
+                        .map(|h| map.get(h.as_str()).map_or_else(String::new, sv_to_string))
+                        .collect(),
+                );
+            }
+        }
+        csv_doc::stringify_rows(&all_rows)
+    } else {
+        let rows: Vec<Vec<String>> = items
+            .iter()
+            .map(|item| match item {
+                ScriptValue::List(cells) => cells.iter().map(sv_to_string).collect(),
+                other => vec![sv_to_string(other)],
+            })
+            .collect();
+        csv_doc::stringify_rows(&rows)
+    }
 }
 
 fn register_env(reg: &mut HostRegistry) {
