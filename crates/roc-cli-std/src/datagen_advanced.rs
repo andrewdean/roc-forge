@@ -1434,4 +1434,600 @@ schema:
         assert_eq!(schema.fields().len(), 4);
         assert_eq!(batches[0].num_rows(), 100);
     }
+
+    #[test]
+    fn profiles_clones_privacy_safe_statistical_twin_and_diffs_profiles() {
+        let (schema, batches) = generate_batches(
+            1000,
+            500,
+            42,
+            vec![
+                ("desk".into(), "weighted_cat:Rates=60|Credit=30|FX=10".into()),
+                ("spread_bps".into(), "normal:15.0:3.0".into()),
+                ("qty".into(), "int64:100:5000".into()),
+                ("trader_email".into(), "email:secret-bank.internal".into()),
+                ("optional_lei".into(), "nullable:10:utf8:LEI".into()),
+            ],
+        )
+        .expect("seed");
+
+        let prof = profile_batches(&schema, &batches).expect("profile");
+        assert_eq!(prof.len(), 5);
+        assert_eq!(prof[0].column, "desk");
+        assert_eq!(prof[0].distinct, 3);
+        assert!((prof[1].mean - 15.0).abs() < 1.0);
+        assert!(prof[4].null_pct > 5.0 && prof[4].null_pct < 16.0);
+
+        let (twin_schema, twin_batches) =
+            clone_stats_batches(&schema, &batches, 1000, 99).expect("clone_stats");
+        assert_eq!(twin_schema.fields().len(), 5);
+
+        // Zero real PII email leakage: no string in twin contains `secret-bank.internal`
+        let twin_emails = twin_batches[0]
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for i in 0..twin_emails.len() {
+            assert!(
+                !twin_emails.value(i).contains("secret-bank.internal"),
+                "PII leaked into twin: {}",
+                twin_emails.value(i)
+            );
+            assert!(twin_emails.value(i).contains("@synthetic.example"));
+        }
+
+        let diffs =
+            diff_table_profiles(&schema, &batches, &twin_schema, &twin_batches).expect("diff");
+        assert_eq!(diffs.len(), 5);
+        let spread_diff = diffs.iter().find(|d| d.column == "spread_bps").unwrap();
+        assert_eq!(spread_diff.drift_status, "ok");
+    }
+}
+
+// ===========================================================================
+// 5. Statistical Profiler, Privacy-Safe Synthetic Twin & Profile Drift Diff
+// ===========================================================================
+
+/// Statistical profile summary of one Arrow column returned by `DataGen.profile!`.
+#[derive(Debug, Clone)]
+pub struct ColumnProfile {
+    pub column: String,
+    pub data_type: String,
+    pub rows: u64,
+    pub nulls: u64,
+    pub null_pct: f64,
+    pub distinct: u64,
+    pub min: String,
+    pub max: String,
+    pub mean: f64,
+    pub stddev: f64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub top_values: String,
+    pub inferred_spec: String,
+}
+
+/// Column-by-column drift comparison returned by `DataGen.diff_profiles!`.
+#[derive(Debug, Clone)]
+pub struct ColumnProfileDiff {
+    pub column: String,
+    pub rows_a: u64,
+    pub rows_b: u64,
+    pub null_pct_a: f64,
+    pub null_pct_b: f64,
+    pub null_pct_delta: f64,
+    pub mean_delta_pct: f64,
+    pub p95_delta_pct: f64,
+    pub distinct_a: u64,
+    pub distinct_b: u64,
+    pub drift_status: String,
+}
+
+/// Profiles every column of an Arrow table (null rates, cardinality, percentiles, top-K weights,
+/// and privacy-safe inferred `DataGen` spec).
+pub fn profile_batches(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<Vec<ColumnProfile>, String> {
+    if batches.is_empty() {
+        return Ok(schema
+            .fields()
+            .iter()
+            .map(|f| ColumnProfile {
+                column: f.name().clone(),
+                data_type: f.data_type().to_string(),
+                rows: 0,
+                nulls: 0,
+                null_pct: 0.0,
+                distinct: 0,
+                min: String::new(),
+                max: String::new(),
+                mean: 0.0,
+                stddev: 0.0,
+                p50: 0.0,
+                p95: 0.0,
+                p99: 0.0,
+                top_values: String::new(),
+                inferred_spec: "utf8:syn".to_owned(),
+            })
+            .collect());
+    }
+    let batch = concat_single_batch(schema, batches)?;
+    let n_rows = batch.num_rows();
+    let rows_u64 = u64::try_from(n_rows).unwrap_or(0);
+    let mut out = Vec::with_capacity(schema.fields().len());
+
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let arr = batch.column(idx);
+        let nulls_u64 = u64::try_from(arr.null_count()).unwrap_or(0);
+        #[allow(clippy::cast_precision_loss)]
+        let null_pct = if rows_u64 == 0 {
+            0.0
+        } else {
+            ((nulls_u64 as f64 / rows_u64 as f64) * 10_000.0).round() / 100.0
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let null_pct_u8 = (null_pct.round() as u8).min(100);
+
+        let profile = profile_single_column(field, arr, rows_u64, nulls_u64, null_pct, null_pct_u8)?;
+        out.push(profile);
+    }
+
+    Ok(out)
+}
+
+/// Synthesizes a privacy-safe statistical twin table matching the source table's schema,
+/// distributions, low-cardinality categorical weights, and null rates without copying high-cardinality PII.
+pub fn clone_stats_batches(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    rows: u64,
+    seed: u64,
+) -> Result<(SchemaRef, Vec<RecordBatch>), String> {
+    let profiles = profile_batches(schema, batches)?;
+    let col_specs: Vec<(String, String)> = profiles
+        .into_iter()
+        .map(|p| (p.column, p.inferred_spec))
+        .collect();
+    generate_batches(rows, rows.clamp(1, 250_000), seed, col_specs)
+}
+
+/// Compares column profiles of two tables (`a` vs `b`) and flags statistical or completeness drift.
+pub fn diff_table_profiles(
+    schema_a: &SchemaRef,
+    batches_a: &[RecordBatch],
+    schema_b: &SchemaRef,
+    batches_b: &[RecordBatch],
+) -> Result<Vec<ColumnProfileDiff>, String> {
+    let prof_a = profile_batches(schema_a, batches_a)?;
+    let prof_b = profile_batches(schema_b, batches_b)?;
+    let map_b: BTreeMap<String, ColumnProfile> =
+        prof_b.into_iter().map(|p| (p.column.clone(), p)).collect();
+
+    let mut out = Vec::with_capacity(prof_a.len());
+    for a in prof_a {
+        if let Some(b) = map_b.get(&a.column) {
+            let null_pct_delta = ((b.null_pct - a.null_pct) * 100.0).round() / 100.0;
+            let mean_delta_pct = if a.mean.abs() > 1e-9 {
+                (((b.mean - a.mean) / a.mean.abs()) * 10_000.0).round() / 100.0
+            } else {
+                0.0
+            };
+            let p95_delta_pct = if a.p95.abs() > 1e-9 {
+                (((b.p95 - a.p95) / a.p95.abs()) * 10_000.0).round() / 100.0
+            } else {
+                0.0
+            };
+            let drift_status = if null_pct_delta.abs() >= 5.0
+                || mean_delta_pct.abs() >= 25.0
+                || p95_delta_pct.abs() >= 35.0
+            {
+                "drift_alert"
+            } else if null_pct_delta.abs() >= 2.0
+                || mean_delta_pct.abs() >= 10.0
+                || p95_delta_pct.abs() >= 15.0
+            {
+                "drift_warn"
+            } else {
+                "ok"
+            };
+            out.push(ColumnProfileDiff {
+                column: a.column,
+                rows_a: a.rows,
+                rows_b: b.rows,
+                null_pct_a: a.null_pct,
+                null_pct_b: b.null_pct,
+                null_pct_delta,
+                mean_delta_pct,
+                p95_delta_pct,
+                distinct_a: a.distinct,
+                distinct_b: b.distinct,
+                drift_status: drift_status.to_owned(),
+            });
+        } else {
+            out.push(ColumnProfileDiff {
+                column: a.column,
+                rows_a: a.rows,
+                rows_b: 0,
+                null_pct_a: a.null_pct,
+                null_pct_b: 100.0,
+                null_pct_delta: 100.0 - a.null_pct,
+                mean_delta_pct: 0.0,
+                p95_delta_pct: 0.0,
+                distinct_a: a.distinct,
+                distinct_b: 0,
+                drift_status: "missing_in_b".to_owned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn wrap_nullable_pct(base: String, null_pct_u8: u8) -> String {
+    if null_pct_u8 > 0 {
+        format!("nullable:{null_pct_u8}:{base}")
+    } else {
+        base
+    }
+}
+
+fn compute_numeric_stats(vals: &mut [f64]) -> (f64, f64, f64, f64, f64, f64, f64) {
+    if vals.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    }
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len();
+    #[allow(clippy::cast_precision_loss)]
+    let n_f = n as f64;
+    let min = vals[0];
+    let max = vals[n - 1];
+    let mean = vals.iter().sum::<f64>() / n_f;
+    let var = vals
+        .iter()
+        .map(|v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n_f;
+    let stddev = var.sqrt();
+    let pct = |q: f64| -> f64 {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let idx = ((q * (n.saturating_sub(1) as f64)).round() as usize).min(n - 1);
+        vals[idx]
+    };
+    let r2 = |x: f64| (x * 100.0).round() / 100.0;
+    (
+        r2(min),
+        r2(max),
+        r2(mean),
+        r2(stddev),
+        r2(pct(0.50)),
+        r2(pct(0.95)),
+        r2(pct(0.99)),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn profile_single_column(
+    field: &Field,
+    arr: &ArrayRef,
+    rows: u64,
+    nulls: u64,
+    null_pct: f64,
+    null_pct_u8: u8,
+) -> Result<ColumnProfile, String> {
+    let col = field.name().clone();
+    let dt_str = field.data_type().to_string();
+    let non_nulls = rows.saturating_sub(nulls);
+
+    match field.data_type() {
+        DataType::Float64 | DataType::Float32 => {
+            let casted = if matches!(field.data_type(), DataType::Float64) {
+                Arc::clone(arr)
+            } else {
+                arrow_cast::cast(arr, &DataType::Float64)
+                    .map_err(|e| format!("profile cast `{col}`: {e}"))?
+            };
+            let a = casted
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| format!("profile `{col}` not Float64"))?;
+            let mut vals = Vec::with_capacity(usize::try_from(non_nulls).unwrap_or(0));
+            let mut distinct_bits = std::collections::HashSet::new();
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    let v = a.value(i);
+                    vals.push(v);
+                    distinct_bits.insert(v.to_bits());
+                }
+            }
+            let (min, max, mean, stddev, p50, p95, p99) = compute_numeric_stats(&mut vals);
+            let base = if min > 0.0 && p50 > 0.0 && p95 > 2.5 * p50 {
+                let mu = ((p50.ln()) * 100.0).round() / 100.0;
+                let sigma = (((p95 / p50).ln() / 1.645).clamp(0.1, 2.5) * 100.0).round() / 100.0;
+                format!("lognormal:{mu}:{sigma}")
+            } else if stddev > 0.0 {
+                format!("normal:{mean}:{stddev}")
+            } else {
+                format!("float64:{min}:{max}")
+            };
+            Ok(ColumnProfile {
+                column: col,
+                data_type: dt_str,
+                rows,
+                nulls,
+                null_pct,
+                distinct: u64::try_from(distinct_bits.len()).unwrap_or(0),
+                min: format!("{min}"),
+                max: format!("{max}"),
+                mean,
+                stddev,
+                p50,
+                p95,
+                p99,
+                top_values: String::new(),
+                inferred_spec: wrap_nullable_pct(base, null_pct_u8),
+            })
+        }
+        DataType::Int64 | DataType::Int32 | DataType::UInt64 | DataType::UInt32 => {
+            let casted = if matches!(field.data_type(), DataType::Int64) {
+                Arc::clone(arr)
+            } else {
+                arrow_cast::cast(arr, &DataType::Int64)
+                    .map_err(|e| format!("profile cast `{col}`: {e}"))?
+            };
+            let a = casted
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| format!("profile `{col}` not Int64"))?;
+            let mut vals_f = Vec::with_capacity(usize::try_from(non_nulls).unwrap_or(0));
+            let mut distinct_i = std::collections::HashSet::new();
+            let mut min_i = i64::MAX;
+            let mut max_i = i64::MIN;
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    let v = a.value(i);
+                    min_i = min_i.min(v);
+                    max_i = max_i.max(v);
+                    distinct_i.insert(v);
+                    #[allow(clippy::cast_precision_loss)]
+                    vals_f.push(v as f64);
+                }
+            }
+            let (_, _, mean, stddev, p50, p95, p99) = compute_numeric_stats(&mut vals_f);
+            let distinct = u64::try_from(distinct_i.len()).unwrap_or(0);
+            let base = if non_nulls > 0 && distinct == non_nulls && min_i >= 0 {
+                format!("seq_int:{min_i}:1")
+            } else if non_nulls > 0 {
+                format!("int64:{min_i}:{max_i}")
+            } else {
+                "int64:0:100".to_owned()
+            };
+            Ok(ColumnProfile {
+                column: col,
+                data_type: dt_str,
+                rows,
+                nulls,
+                null_pct,
+                distinct,
+                min: if non_nulls > 0 { format!("{min_i}") } else { String::new() },
+                max: if non_nulls > 0 { format!("{max_i}") } else { String::new() },
+                mean,
+                stddev,
+                p50,
+                p95,
+                p99,
+                top_values: String::new(),
+                inferred_spec: wrap_nullable_pct(base, null_pct_u8),
+            })
+        }
+        DataType::Boolean => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .ok_or_else(|| format!("profile `{col}` not Boolean"))?;
+            let mut trues = 0u64;
+            let mut falses = 0u64;
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    if a.value(i) {
+                        trues += 1;
+                    } else {
+                        falses += 1;
+                    }
+                }
+            }
+            let distinct = u64::from(trues > 0) + u64::from(falses > 0);
+            Ok(ColumnProfile {
+                column: col,
+                data_type: dt_str,
+                rows,
+                nulls,
+                null_pct,
+                distinct,
+                min: if falses > 0 { "false".to_owned() } else { "true".to_owned() },
+                max: if trues > 0 { "true".to_owned() } else { "false".to_owned() },
+                mean: 0.0,
+                stddev: 0.0,
+                p50: 0.0,
+                p95: 0.0,
+                p99: 0.0,
+                top_values: format!("true={trues}, false={falses}"),
+                inferred_spec: wrap_nullable_pct("bool".to_owned(), null_pct_u8),
+            })
+        }
+        DataType::Date32 => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .ok_or_else(|| format!("profile `{col}` not Date32"))?;
+            let mut min_d = i32::MAX;
+            let mut max_d = i32::MIN;
+            let mut distinct = std::collections::HashSet::new();
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    let v = a.value(i);
+                    min_d = min_d.min(v);
+                    max_d = max_d.max(v);
+                    distinct.insert(v);
+                }
+            }
+            let epoch = jiff::civil::date(1970, 1, 1);
+            let min_str = if non_nulls > 0 {
+                epoch
+                    .checked_add(jiff::Span::new().days(min_d))
+                    .map_or_else(|_| "2026-01-01".to_owned(), |d| d.to_string())
+            } else {
+                "2026-01-01".to_owned()
+            };
+            let max_str = if non_nulls > 0 {
+                epoch
+                    .checked_add(jiff::Span::new().days(max_d))
+                    .map_or_else(|_| min_str.clone(), |d| d.to_string())
+            } else {
+                min_str.clone()
+            };
+            let span = if non_nulls > 0 {
+                max_d.saturating_sub(min_d).max(1)
+            } else {
+                30
+            };
+            Ok(ColumnProfile {
+                column: col,
+                data_type: dt_str,
+                rows,
+                nulls,
+                null_pct,
+                distinct: u64::try_from(distinct.len()).unwrap_or(0),
+                min: min_str.clone(),
+                max: max_str,
+                mean: 0.0,
+                stddev: 0.0,
+                p50: 0.0,
+                p95: 0.0,
+                p99: 0.0,
+                top_values: String::new(),
+                inferred_spec: wrap_nullable_pct(format!("date:{min_str}:{span}"), null_pct_u8),
+            })
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            let a = arr
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .ok_or_else(|| format!("profile `{col}` not Timestamp(ms)"))?;
+            let mut min_t = i64::MAX;
+            let mut max_t = i64::MIN;
+            let mut distinct = std::collections::HashSet::new();
+            for i in 0..a.len() {
+                if !a.is_null(i) {
+                    let v = a.value(i);
+                    min_t = min_t.min(v);
+                    max_t = max_t.max(v);
+                    distinct.insert(v);
+                }
+            }
+            let base_ms = if non_nulls > 0 { min_t } else { 1_735_689_600_000 };
+            let step_ms = if non_nulls > 1 {
+                let n_steps = i64::try_from(non_nulls - 1).unwrap_or(1).max(1);
+                (max_t.saturating_sub(min_t) / n_steps).max(1)
+            } else {
+                1000
+            };
+            Ok(ColumnProfile {
+                column: col,
+                data_type: dt_str,
+                rows,
+                nulls,
+                null_pct,
+                distinct: u64::try_from(distinct.len()).unwrap_or(0),
+                min: if non_nulls > 0 { format!("{min_t}") } else { String::new() },
+                max: if non_nulls > 0 { format!("{max_t}") } else { String::new() },
+                mean: 0.0,
+                stddev: 0.0,
+                p50: 0.0,
+                p95: 0.0,
+                p99: 0.0,
+                top_values: String::new(),
+                inferred_spec: wrap_nullable_pct(
+                    format!("timestamp_ms:{base_ms}:{step_ms}"),
+                    null_pct_u8,
+                ),
+            })
+        }
+        _ => {
+            // Utf8 / LargeUtf8 / Utf8View / fallback string profiling
+            let vals = array_to_string_vec(arr)?;
+            let mut freq: BTreeMap<String, u64> = BTreeMap::new();
+            let mut email_hits = 0u64;
+            let mut uuid_hits = 0u64;
+            for (i, v) in vals.into_iter().enumerate() {
+                if arr.is_null(i) {
+                    continue;
+                }
+                if v.contains('@') && v.contains('.') {
+                    email_hits += 1;
+                }
+                if v.len() == 36 && v.as_bytes()[8] == b'-' && v.as_bytes()[13] == b'-' {
+                    uuid_hits += 1;
+                }
+                *freq.entry(v).or_insert(0) += 1;
+            }
+            let distinct = u64::try_from(freq.len()).unwrap_or(0);
+            let mut ranked: Vec<(String, u64)> = freq.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            // Privacy guard: ONLY emit real category strings when low-cardinality enum
+            let is_low_card_enum = distinct > 0 && distinct <= 32 && distinct.saturating_mul(4) <= non_nulls;
+            let top_values = if is_low_card_enum {
+                ranked
+                    .iter()
+                    .take(5)
+                    .map(|(k, c)| format!("{k}={c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                format!("(high-cardinality: {distinct} distinct)")
+            };
+            let base = if is_low_card_enum {
+                let weighted = ranked
+                    .iter()
+                    .map(|(k, c)| format!("{}={c}", k.replace(['|', '='], "_")))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                format!("weighted_cat:{weighted}")
+            } else if non_nulls > 0 && email_hits.saturating_mul(2) >= non_nulls {
+                "email:synthetic.example".to_owned()
+            } else if non_nulls > 0 && uuid_hits.saturating_mul(2) >= non_nulls {
+                "uuid".to_owned()
+            } else if non_nulls > 0 && distinct == non_nulls {
+                "seq_id:SYN-".to_owned()
+            } else {
+                "utf8:syn".to_owned()
+            };
+            Ok(ColumnProfile {
+                column: col,
+                data_type: dt_str,
+                rows,
+                nulls,
+                null_pct,
+                distinct,
+                min: String::new(),
+                max: String::new(),
+                mean: 0.0,
+                stddev: 0.0,
+                p50: 0.0,
+                p95: 0.0,
+                p99: 0.0,
+                top_values,
+                inferred_spec: wrap_nullable_pct(base, null_pct_u8),
+            })
+        }
+    }
 }

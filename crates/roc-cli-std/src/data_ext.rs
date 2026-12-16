@@ -18,8 +18,9 @@ use crate::datagen::{self, ColSpecDoc, GeneratedAsset, ParquetGenResult, VectorP
 use crate::datagen_advanced::{self, OdcsTableSpec};
 #[cfg(feature = "lakehouse")]
 use crate::datagen_advanced::{
-    AnomalyRule, RegimeShift, RelationalTableDef, TimeSeriesSpec, generate_from_odcs_file,
-    generate_relational_tables, generate_timeseries_batches, inject_anomalies_batches,
+    AnomalyRule, ColumnProfile, ColumnProfileDiff, RegimeShift, RelationalTableDef, TimeSeriesSpec,
+    clone_stats_batches, diff_table_profiles, generate_from_odcs_file, generate_relational_tables,
+    generate_timeseries_batches, inject_anomalies_batches, profile_batches,
 };
 #[cfg(feature = "lakehouse")]
 use crate::lakehouse::{
@@ -124,6 +125,24 @@ impl ScriptExtension for DataExtension {
                     module: "DataGen".to_owned(),
                     function: "from_odcs".to_owned(),
                     doc: "Generate synthetic Arrow table handle directly from an ODCS v2/v3 YAML/JSON data contract"
+                        .to_owned(),
+                },
+                ExtensionFnMeta {
+                    module: "DataGen".to_owned(),
+                    function: "profile".to_owned(),
+                    doc: "Profile column statistics (nulls, cardinality, mean, stddev, p50/p95/p99, inferred spec) of a table handle"
+                        .to_owned(),
+                },
+                ExtensionFnMeta {
+                    module: "DataGen".to_owned(),
+                    function: "clone_stats".to_owned(),
+                    doc: "Synthesize a privacy-safe statistical twin table matching a source handle's distributions without copying PII"
+                        .to_owned(),
+                },
+                ExtensionFnMeta {
+                    module: "DataGen".to_owned(),
+                    function: "diff_profiles".to_owned(),
+                    doc: "Compare column profiles of two table handles and flag completeness or distribution drift"
                         .to_owned(),
                 },
             ]);
@@ -407,6 +426,46 @@ fn register_lakehouse(reg: &mut HostRegistry, session: &LakehouseSession) {
         let res = generate_from_odcs_file(&path, rows, seed)
             .and_then(|(_, schema, batches)| s.insert(TableSlot { schema, batches }))
             .map(ScriptValue::U64);
+        Ok(res_to_sv(res))
+    });
+
+    let s = session.clone();
+    reg.register("DataGen", "profile", move |_ctx, args| {
+        let handle = arg_u64(args, 0);
+        let res = s
+            .get(handle)
+            .and_then(|slot| profile_batches(&slot.schema, &slot.batches))
+            .map(|cols| ScriptValue::list(cols.into_iter().map(col_profile_to_sv).collect()));
+        Ok(res_to_sv(res))
+    });
+
+    let s = session.clone();
+    reg.register("DataGen", "clone_stats", move |_ctx, args| {
+        let handle = arg_u64(args, 0);
+        let rows = arg_u64(args, 1);
+        let seed = arg_u64(args, 2);
+        let res = s
+            .get(handle)
+            .and_then(|slot| clone_stats_batches(&slot.schema, &slot.batches, rows, seed))
+            .and_then(|(schema, batches)| s.insert(TableSlot { schema, batches }))
+            .map(ScriptValue::U64);
+        Ok(res_to_sv(res))
+    });
+
+    let s = session.clone();
+    reg.register("DataGen", "diff_profiles", move |_ctx, args| {
+        let handle_a = arg_u64(args, 0);
+        let handle_b = arg_u64(args, 1);
+        let res = s.get(handle_a).and_then(|slot_a| {
+            let slot_b = s.get(handle_b)?;
+            diff_table_profiles(
+                &slot_a.schema,
+                &slot_a.batches,
+                &slot_b.schema,
+                &slot_b.batches,
+            )
+            .map(|diffs| ScriptValue::list(diffs.into_iter().map(col_diff_to_sv).collect()))
+        });
         Ok(res_to_sv(res))
     });
 
@@ -812,6 +871,44 @@ fn vector_point_to_sv(p: VectorPoint) -> ScriptValue {
                 ("bucket", ScriptValue::str(p.bucket)),
             ]),
         ),
+    ])
+}
+
+#[cfg(feature = "lakehouse")]
+fn col_profile_to_sv(p: ColumnProfile) -> ScriptValue {
+    record([
+        ("column", ScriptValue::str(p.column)),
+        ("data_type", ScriptValue::str(p.data_type)),
+        ("rows", ScriptValue::U64(p.rows)),
+        ("nulls", ScriptValue::U64(p.nulls)),
+        ("null_pct", ScriptValue::F64(p.null_pct)),
+        ("distinct", ScriptValue::U64(p.distinct)),
+        ("min", ScriptValue::str(p.min)),
+        ("max", ScriptValue::str(p.max)),
+        ("mean", ScriptValue::F64(p.mean)),
+        ("stddev", ScriptValue::F64(p.stddev)),
+        ("p50", ScriptValue::F64(p.p50)),
+        ("p95", ScriptValue::F64(p.p95)),
+        ("p99", ScriptValue::F64(p.p99)),
+        ("top_values", ScriptValue::str(p.top_values)),
+        ("inferred_spec", ScriptValue::str(p.inferred_spec)),
+    ])
+}
+
+#[cfg(feature = "lakehouse")]
+fn col_diff_to_sv(d: ColumnProfileDiff) -> ScriptValue {
+    record([
+        ("column", ScriptValue::str(d.column)),
+        ("rows_a", ScriptValue::U64(d.rows_a)),
+        ("rows_b", ScriptValue::U64(d.rows_b)),
+        ("null_pct_a", ScriptValue::F64(d.null_pct_a)),
+        ("null_pct_b", ScriptValue::F64(d.null_pct_b)),
+        ("null_pct_delta", ScriptValue::F64(d.null_pct_delta)),
+        ("mean_delta_pct", ScriptValue::F64(d.mean_delta_pct)),
+        ("p95_delta_pct", ScriptValue::F64(d.p95_delta_pct)),
+        ("distinct_a", ScriptValue::U64(d.distinct_a)),
+        ("distinct_b", ScriptValue::U64(d.distinct_b)),
+        ("drift_status", ScriptValue::str(d.drift_status)),
     ])
 }
 

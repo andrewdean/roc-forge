@@ -71,7 +71,7 @@ kafka = ["http", "arrow-ipc", "dep:rskafka"]
 qdrant = ["http"]
 flight = ["http", "arrow-ipc", "dep:arrow-flight", "dep:bytes", "dep:tokio-stream", "dep:tonic"]
 db-ops = ["sqlite", "postgres", "valkey", "kafka", "qdrant", "flight"]
-script-host = ["dep:roc-forge-script", "dep:roc-forge-eval"]
+script-host = ["dep:roc-forge-hir", "dep:roc-forge-script", "dep:roc-forge-eval"]
 full = ["http", "data", "cloud-ops", "script-host"]
 
 [dependencies]
@@ -153,6 +153,7 @@ tonic = { version = "0.14", optional = true }
 
 # `script-host` feature (instant Roc 0.1.0 scripting via roc-forge-eval)
 roc-forge-eval = { path = "../roc-forge-eval", optional = true }
+roc-forge-hir = { path = "../roc-forge-hir", optional = true }
 roc-forge-script = { path = "../roc-forge-script", features = ["stdio-server"], optional = true }
 
 [[bin]]
@@ -189,6 +190,11 @@ required-features = ["script-host"]
 name = "roc-forge-ext-nu"
 path = "src/bin/roc_forge_ext_nu.rs"
 required-features = ["script-host"]
+
+[[bin]]
+name = "roc-forge-ext-perf"
+path = "src/bin/roc_forge_ext_perf.rs"
+required-features = ["script-host", "http"]
 
 [[bin]]
 name = "roc-forge-ext-sqlite"

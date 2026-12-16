@@ -62,6 +62,8 @@ pub mod nix_pkg;
 pub mod nu_ext;
 pub mod par;
 pub mod path;
+#[cfg(all(feature = "script-host", feature = "http"))]
+pub mod perf_ext;
 pub mod posix;
 #[cfg(all(feature = "script-host", feature = "postgres"))]
 pub mod postgres_ext;
