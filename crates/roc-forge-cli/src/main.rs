@@ -1,3 +1,4 @@
+mod cli_host;
 mod extension_host;
 mod scaffold;
 mod script_cli;

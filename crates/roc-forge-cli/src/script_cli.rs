@@ -1,7 +1,6 @@
 //! Instant Roc 0.1.0 scripting (`roc-forge eval`, `roc-forge run`, `roc-forge repl`, `roc-forge test --engine=eval`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::env;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -10,20 +9,15 @@ use std::str::FromStr;
 use roc_forge_eval::{Evaluator, ModuleLoader, ReplSession, run_script_main};
 use roc_forge_hir::{Int64Mode, ProjectConfig};
 use roc_forge_script::{
-    CapabilityProfile, EvalBudget, HostRegistry, ScriptContext, ScriptError, ScriptPipeline,
-    ScriptValue, sha256_hex,
+    CapabilityProfile, EvalBudget, ScriptContext, ScriptError, ScriptPipeline, ScriptValue,
 };
 use roc_forge_wasm::{WasmCompileMode, WasmScriptEngine, compile_wasm};
 
+use crate::cli_host::{BUILTIN_CLI_MODULES, build_cli_host};
 use crate::extension_host::{
     ExtensionPolicy, LazyExtensionClient, discover_installed_extensions, env_enabled_extensions,
     load_enabled_extensions, load_global_extensions_config,
 };
-
-/// Built-in CLI host modules automatically imported in `roc-forge eval` and `roc-forge repl`.
-const BUILTIN_CLI_MODULES: &[&str] = &[
-    "Term", "Stdout", "Stderr", "Args", "Env", "Fs", "Path", "Hash",
-];
 
 /// Execution engine selected for `roc-forge run` / `roc-forge test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,201 +80,6 @@ impl ModuleLoader for FsModuleLoader {
         Err(ScriptError::UndefinedSymbol {
             name: format!("module `{import_path}` (searched {})", self.roots.len()),
         })
-    }
-}
-
-/// Builds the built-in CLI scripting host (`Term`, `Args`, `Env`, `Fs`, `Path`, `Hash`).
-pub fn build_cli_host(run_args: Vec<String>) -> HostRegistry {
-    let mut reg = HostRegistry::empty();
-
-    // Term.*
-    reg.register("Term", "println", |_ctx, args| {
-        let line = args.first().map_or(String::new(), script_val_display);
-        println!("{line}");
-        Ok(ScriptValue::Unit)
-    });
-    reg.register("Term", "print", |_ctx, args| {
-        let text = args.first().map_or(String::new(), script_val_display);
-        print!("{text}");
-        let _ = io::stdout().flush();
-        Ok(ScriptValue::Unit)
-    });
-    reg.register("Term", "eprintln", |_ctx, args| {
-        let line = args.first().map_or(String::new(), script_val_display);
-        eprintln!("{line}");
-        Ok(ScriptValue::Unit)
-    });
-    reg.register("Term", "is_tty", |_ctx, _args| {
-        Ok(ScriptValue::Bool(io::IsTerminal::is_terminal(&io::stdout())))
-    });
-
-    // Stdout.* / Stderr.* (Roc 0.1.0 basic-cli tutorial compatibility)
-    reg.register("Stdout", "line", |_ctx, args| {
-        let line = args.first().map_or(String::new(), script_val_display);
-        println!("{line}");
-        Ok(ScriptValue::ok(ScriptValue::Unit))
-    });
-    reg.register("Stdout", "write", |_ctx, args| {
-        let text = args.first().map_or(String::new(), script_val_display);
-        print!("{text}");
-        let _ = io::stdout().flush();
-        Ok(ScriptValue::ok(ScriptValue::Unit))
-    });
-    reg.register("Stderr", "line", |_ctx, args| {
-        let line = args.first().map_or(String::new(), script_val_display);
-        eprintln!("{line}");
-        Ok(ScriptValue::ok(ScriptValue::Unit))
-    });
-    reg.register("Stderr", "write", |_ctx, args| {
-        let text = args.first().map_or(String::new(), script_val_display);
-        eprint!("{text}");
-        let _ = io::stderr().flush();
-        Ok(ScriptValue::ok(ScriptValue::Unit))
-    });
-
-    // Args.*
-    let argv_for_all = run_args.clone();
-    reg.register("Args", "all", move |_ctx, _args| {
-        Ok(ScriptValue::list(
-            argv_for_all
-                .iter()
-                .map(|a| ScriptValue::str(a.clone()))
-                .collect(),
-        ))
-    });
-    reg.register("Args", "parse", move |_ctx, args| {
-        let raw_argv: Vec<String> = match args.first() {
-            Some(ScriptValue::List(items)) => items.iter().map(script_val_display).collect(),
-            _ => run_args.clone(),
-        };
-        Ok(parse_cli_argv(&raw_argv))
-    });
-
-    // Env.*
-    reg.register("Env", "var", |_ctx, args| {
-        let key = args.first().map_or(String::new(), script_val_display);
-        match env::var(&key) {
-            Ok(v) => Ok(ScriptValue::ok(ScriptValue::str(v))),
-            Err(_) => Ok(ScriptValue::err(ScriptValue::tag("NotFound", Vec::new()))),
-        }
-    });
-    reg.register("Env", "cwd", |_ctx, _args| match env::current_dir() {
-        Ok(p) => Ok(ScriptValue::ok(ScriptValue::str(
-            p.to_string_lossy().into_owned(),
-        ))),
-        Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
-    });
-
-    // Fs.*
-    reg.register("Fs", "read_utf8", |_ctx, args| {
-        let path = args.first().map_or(String::new(), script_val_display);
-        match fs::read_to_string(&path) {
-            Ok(text) => Ok(ScriptValue::ok(ScriptValue::str(text))),
-            Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
-        }
-    });
-    reg.register("Fs", "write_utf8", |_ctx, args| {
-        let path = args.first().map_or(String::new(), script_val_display);
-        let content = args.get(1).map_or(String::new(), script_val_display);
-        match fs::write(&path, content) {
-            Ok(()) => Ok(ScriptValue::ok(ScriptValue::Unit)),
-            Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
-        }
-    });
-    reg.register("Fs", "exists", |_ctx, args| {
-        let path = args.first().map_or(String::new(), script_val_display);
-        Ok(ScriptValue::Bool(Path::new(&path).exists()))
-    });
-    reg.register("Fs", "list_dir", |_ctx, args| {
-        let path = args.first().map_or_else(|| ".".to_owned(), script_val_display);
-        match fs::read_dir(&path) {
-            Ok(entries) => {
-                let mut names = Vec::new();
-                for entry in entries.flatten() {
-                    names.push(ScriptValue::str(
-                        entry.file_name().to_string_lossy().into_owned(),
-                    ));
-                }
-                Ok(ScriptValue::ok(ScriptValue::list(names)))
-            }
-            Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
-        }
-    });
-
-    // Path.*
-    reg.register("Path", "join", |_ctx, args| {
-        let a = args.first().map_or(String::new(), script_val_display);
-        let b = args.get(1).map_or(String::new(), script_val_display);
-        Ok(ScriptValue::str(
-            Path::new(&a).join(&b).to_string_lossy().into_owned(),
-        ))
-    });
-    reg.register("Path", "basename", |_ctx, args| {
-        let a = args.first().map_or(String::new(), script_val_display);
-        let name = Path::new(&a)
-            .file_name()
-            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        Ok(ScriptValue::str(name))
-    });
-    reg.register("Path", "dirname", |_ctx, args| {
-        let a = args.first().map_or(String::new(), script_val_display);
-        let parent = Path::new(&a)
-            .parent()
-            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-        Ok(ScriptValue::str(parent))
-    });
-
-    // Hash.*
-    reg.register("Hash", "sha256_utf8", |_ctx, args| {
-        let text = args.first().map_or(String::new(), script_val_display);
-        Ok(ScriptValue::str(sha256_hex(text.as_bytes())))
-    });
-
-    reg
-}
-
-fn parse_cli_argv(argv: &[String]) -> ScriptValue {
-    let mut flags: Vec<ScriptValue> = Vec::new();
-    let mut positionals: Vec<ScriptValue> = Vec::new();
-    let mut i = 0;
-    while i < argv.len() {
-        let cur = &argv[i];
-        if let Some(rest) = cur.strip_prefix("--") {
-            if let Some((k, v)) = rest.split_once('=') {
-                flags.push(ScriptValue::tuple(vec![
-                    ScriptValue::str(k.to_owned()),
-                    ScriptValue::str(v.to_owned()),
-                ]));
-            } else if argv.get(i + 1).is_some_and(|n| !n.starts_with('-')) {
-                flags.push(ScriptValue::tuple(vec![
-                    ScriptValue::str(rest.to_owned()),
-                    ScriptValue::str(argv[i + 1].clone()),
-                ]));
-                i += 1;
-            } else {
-                flags.push(ScriptValue::tuple(vec![
-                    ScriptValue::str(rest.to_owned()),
-                    ScriptValue::str("true"),
-                ]));
-            }
-        } else {
-            positionals.push(ScriptValue::str(cur.clone()));
-        }
-        i += 1;
-    }
-    let mut rec: BTreeMap<std::sync::Arc<str>, ScriptValue> = BTreeMap::new();
-    rec.insert(std::sync::Arc::from("flags"), ScriptValue::list(flags));
-    rec.insert(
-        std::sync::Arc::from("positionals"),
-        ScriptValue::list(positionals),
-    );
-    ScriptValue::record(rec)
-}
-
-fn script_val_display(val: &ScriptValue) -> String {
-    match val {
-        ScriptValue::Str(s) => s.to_string(),
-        other => other.to_string(),
     }
 }
 
