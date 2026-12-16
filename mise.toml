@@ -41,11 +41,11 @@ run = "cargo build --release -p roc-forge-cli"
 
 [tasks.install]
 description = "Install the roc-forge binary into ~/.cargo/bin for reuse across projects"
-run = "cargo install --path crates/roc-forge-cli --force"
+run = "cargo install --locked --path crates/roc-forge-cli --force"
 
 [tasks.install-extensions]
 description = "Install all 14 standard roc-forge-ext-* scripting extensions into ~/.cargo/bin"
-run = "cargo install --path crates/roc-cli-std --force --features full,lakehouse,db-ops"
+run = "cargo install --locked --path crates/roc-cli-std --force --features full,lakehouse,db-ops"
 
 [tasks.install-all]
 description = "Install roc-forge CLI and all 14 standard scripting extensions into ~/.cargo/bin"
