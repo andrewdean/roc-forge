@@ -130,6 +130,11 @@ export function listFold(xs, initial, fn) {
   for (let i = 0; i < xs.length; i++) acc = fn(acc, xs[i]);
   return acc;
 }
+export function listFoldRev(xs, initial, fn) {
+  let acc = initial;
+  for (let i = xs.length - 1; i >= 0; i--) acc = fn(acc, xs[i]);
+  return acc;
+}
 export function listAny(xs, pred) { return xs.some(pred); }
 export function listAll(xs, pred) { return xs.every(pred); }
 export function listFindFirst(xs, pred) {

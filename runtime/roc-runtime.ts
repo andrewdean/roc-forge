@@ -243,6 +243,18 @@ export function listFold<T, S>(
   return acc;
 }
 
+export function listFoldRev<T, S>(
+  xs: readonly T[],
+  initial: S,
+  fn: (acc: S, item: T) => S,
+): S {
+  let acc = initial;
+  for (let i = xs.length - 1; i >= 0; i--) {
+    acc = fn(acc, xs[i]!);
+  }
+  return acc;
+}
+
 export function listAny<T>(xs: readonly T[], pred: (x: T) => boolean): boolean {
   return xs.some(pred);
 }

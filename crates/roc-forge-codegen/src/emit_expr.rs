@@ -1091,6 +1091,9 @@ impl<'a> Emitter<'a> {
             (MethodDomain::List | MethodDomain::Unknown, "fold") => {
                 format!("_roc.listFold({})", all_args())
             }
+            (MethodDomain::List | MethodDomain::Unknown, "fold_rev") => {
+                format!("_roc.listFoldRev({})", all_args())
+            }
             (MethodDomain::List | MethodDomain::Unknown, "any") => {
                 format!("_roc.listAny({})", all_args())
             }
@@ -1422,6 +1425,7 @@ fn resolve_builtin_module_fn(path: &[String], member: &str, int64: Int64Mode) ->
         (["List"], "keep_if") => Some("_roc.listKeepIf"),
         (["List"], "drop_if") => Some("_roc.listDropIf"),
         (["List"], "fold") => Some("_roc.listFold"),
+        (["List"], "fold_rev") => Some("_roc.listFoldRev"),
         (["List"], "any") => Some("_roc.listAny"),
         (["List"], "all") => Some("_roc.listAll"),
         (["List"], "find_first") => Some("_roc.listFindFirst"),
@@ -1465,8 +1469,8 @@ fn resolve_builtin_module_fn(path: &[String], member: &str, int64: Int64Mode) ->
         (["Js"], "from_str" | "from_f64" | "from_bool") => Some("_roc.jsIdentity"),
         (["Js"], "round_u64") => Some("_roc.jsRoundU64"),
         (["Js"], "date_iso") => Some("_roc.jsDateIso"),
-        (["Js"], "as_list") => Some("_roc.jsAsList"),
-        (["Js"], "get_prop") => Some("_roc.jsGetProp"),
+        (["Js"], "as_list" | "to_list") => Some("_roc.jsAsList"),
+        (["Js"], "get_prop" | "get") => Some("_roc.jsGetProp"),
         (["Js"], "object_from_pairs") => Some("_roc.jsObjectFromPairs"),
         (["Js"], "event_target_value") => Some("_roc.jsEventTargetValue"),
         (["Js"], "event_target_checked") => Some("_roc.jsEventTargetChecked"),
