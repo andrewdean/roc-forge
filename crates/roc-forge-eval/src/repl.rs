@@ -13,6 +13,7 @@ use crate::eval::Evaluator;
 /// Stateful Roc 0.1.0 REPL session accumulating definitions across lines.
 #[derive(Debug, Clone)]
 pub struct ReplSession {
+    auto_imports: Vec<String>,
     definitions: Vec<String>,
     budget: EvalBudget,
     profile: CapabilityProfile,
@@ -23,11 +24,20 @@ impl ReplSession {
     /// Creates a new pure REPL session.
     pub fn new(budget: EvalBudget, profile: CapabilityProfile) -> Self {
         Self {
+            auto_imports: Vec::new(),
             definitions: Vec::new(),
             budget,
             profile,
             history: Vec::new(),
         }
+    }
+
+    /// Pre-imports host/extension module names (e.g. `Term`, `Fs`, `Aws`, `K8s`) into every REPL
+    /// evaluation so expressions can call them without typing `import`.
+    #[must_use]
+    pub fn with_auto_imports(mut self, modules: Vec<String>) -> Self {
+        self.auto_imports = modules;
+        self
     }
 
     /// Resets all accumulated session definitions.
@@ -66,7 +76,7 @@ impl ReplSession {
                 split_top_level_binding(line).is_none_or(|(existing, _)| existing != lhs)
             });
             candidate.push(trimmed.to_owned());
-            let source = build_repl_module(&candidate, "()");
+            let source = build_repl_module(&self.auto_imports, &candidate, "()");
             let pipeline = ScriptPipeline::from_source("Repl", source)
                 .verify(&ProjectConfig::default(), Int64Mode::Number)?
                 .authorize(self.profile.clone())?;
@@ -81,7 +91,7 @@ impl ReplSession {
             return Ok(value);
         }
 
-        let source = build_repl_module(&self.definitions, trimmed);
+        let source = build_repl_module(&self.auto_imports, &self.definitions, trimmed);
         let pipeline = ScriptPipeline::from_source("Repl", source)
             .verify(&ProjectConfig::default(), Int64Mode::Number)?
             .authorize(self.profile.clone())?;
@@ -103,8 +113,14 @@ impl ReplSession {
     }
 }
 
-fn build_repl_module(defs: &[String], expr: &str) -> String {
-    let mut src = String::from("module [__repl_eval]\n\n");
+fn build_repl_module(auto_imports: &[String], defs: &[String], expr: &str) -> String {
+    let mut src = String::from("module [__repl_eval]\n");
+    for mod_name in auto_imports {
+        src.push_str("import ext.");
+        src.push_str(mod_name);
+        src.push('\n');
+    }
+    src.push('\n');
     for d in defs {
         src.push_str(d);
         src.push('\n');
@@ -170,5 +186,27 @@ mod tests {
             repl.eval_line("double(x)", &host, &ctx).unwrap(),
             ScriptValue::I64(200)
         );
+    }
+
+    #[test]
+    fn repl_auto_imports_expose_only_configured_host_modules() {
+        let mut host = HostRegistry::empty();
+        host.register("Demo", "greet", |_ctx, args| {
+            let who = args.first().map_or("world", |v| v.as_str().unwrap_or("world"));
+            Ok(ScriptValue::str(format!("hello, {who}")))
+        });
+        let ctx = ScriptContext::default();
+
+        let mut repl = ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Unrestricted)
+            .with_auto_imports(vec!["Demo".to_owned()]);
+        assert_eq!(
+            repl.eval_line("Demo.greet!(\"roc\")", &host, &ctx).unwrap(),
+            ScriptValue::str("hello, roc")
+        );
+
+        // Without auto-import, calling an un-imported module fails semantic resolution.
+        let mut plain_repl =
+            ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Unrestricted);
+        assert!(plain_repl.eval_line("Demo.greet!(\"roc\")", &host, &ctx).is_err());
     }
 }

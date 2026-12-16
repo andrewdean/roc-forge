@@ -34,8 +34,8 @@ use extension_host::{run_ext_build, run_ext_info, run_ext_init, run_ext_install}
 use roc_forge_wasm::WasmCompileMode;
 use scaffold::{InitMode, UiPreset, plan_scaffold, sync_std_package, write_scaffold};
 use script_cli::{
-    ScriptEngine, build_wasm_file, parse_wasm_backend, run_eval_script, run_eval_tests,
-    run_ext_list, run_repl, run_wasm_script,
+    ScriptEngine, build_wasm_file, parse_wasm_backend, run_eval_inline, run_eval_script,
+    run_eval_tests, run_ext_list, run_repl, run_wasm_script,
 };
 
 // --- Typestate Compiler Pipeline ---
@@ -158,6 +158,13 @@ enum CliCommand {
         release: bool,
         config_path: Option<PathBuf>,
         extensions: Vec<String>,
+        run_args: Vec<String>,
+    },
+    Eval {
+        expr: String,
+        config_path: Option<PathBuf>,
+        extensions: Vec<String>,
+        json: bool,
         run_args: Vec<String>,
     },
     Repl {
@@ -311,6 +318,8 @@ USAGE:
   roc-forge check   <file.roc|dir> [--emit rs] [--config <roc-forge.toml>]
   roc-forge test    <file.roc|dir> [--emit test|rs] [--engine eval|rs] [--ext <name,...>] [--int64 number|bigint] [--config <roc-forge.toml>]
   roc-forge run     <file.roc> [--engine eval|wasm|rs] [--ext <name,...>] [--wasm-backend direct|rust-wasip2] [--fn <name>] [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge run     -e <expr> [--ext <name,...>] [--json] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge eval    <expr> [--ext <name,...>] [--json] [--config <roc-forge.toml>] [-- <args...>]
   roc-forge repl    [--ext <name,...>] [--config <roc-forge.toml>]
   roc-forge ext     list | info <name> | init <name> [dir] [--force] | build [dir] [--features <csv>] [--bin <name>] | install [dir] [--features <csv>] [--bin <name>]
   roc-forge bindgen <file.ts|.d.ts> [--module <Name>] [--from <specifier>] [--out <dir>]
@@ -350,6 +359,8 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     let mut entry_fn: Option<String> = None;
     let mut release = false;
     let mut extensions: Vec<String> = Vec::new();
+    let mut eval_expr: Option<String> = None;
+    let mut json_output = false;
     let mut features: Option<String> = None;
     let mut ext_bin: Option<String> = None;
     let mut extra_positionals: Vec<String> = Vec::new();
@@ -362,9 +373,12 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             run_args.extend(args[i + 1..].iter().cloned());
             break;
         }
-        let (flag_name, inline_val) = arg
-            .split_once('=')
-            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let (flag_name, inline_val) = if arg.starts_with('-') {
+            arg.split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)))
+        } else {
+            (arg, None)
+        };
         let next_val = |flag: &str, idx: &mut usize| -> Result<String, CliError> {
             if let Some(v) = inline_val {
                 Ok(v.to_string())
@@ -472,11 +486,24 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
                     }
                 }
             }
+            "-e" | "--eval" => {
+                eval_expr = Some(next_val("--eval", &mut i)?);
+            }
+            "--json" => {
+                json_output = true;
+            }
             "--release" => {
                 release = true;
             }
             flag if flag.starts_with('-') => {
-                return Err(CliError::Usage(format!("unknown flag `{arg}`")));
+                if sub == "eval"
+                    && input.is_none()
+                    && flag.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+                {
+                    input = Some(PathBuf::from(arg));
+                } else {
+                    return Err(CliError::Usage(format!("unknown flag `{arg}`")));
+                }
             }
             positional => {
                 if input.is_some() {
@@ -526,6 +553,33 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
         return Ok(CliCommand::Stubs {
             dir,
             rust: rust_stubs,
+        });
+    }
+
+    if sub == "eval" {
+        let expr = eval_expr
+            .or_else(|| input.map(|p| p.to_string_lossy().into_owned()))
+            .ok_or_else(|| {
+                CliError::Usage("`roc-forge eval` requires an expression argument".into())
+            })?;
+        return Ok(CliCommand::Eval {
+            expr,
+            config_path,
+            extensions,
+            json: json_output,
+            run_args,
+        });
+    }
+
+    if sub == "run"
+        && let Some(expr) = eval_expr
+    {
+        return Ok(CliCommand::Eval {
+            expr,
+            config_path,
+            extensions,
+            json: json_output,
+            run_args,
         });
     }
 
@@ -1470,6 +1524,20 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
                     run_rust_app(&input, config_path.as_deref(), &config, release, &run_args)
                 }
             }
+        }
+        CliCommand::Eval {
+            expr,
+            config_path,
+            extensions,
+            json,
+            run_args,
+        } => {
+            let config = load_config(Path::new("."), config_path.as_deref())?;
+            let exit_code = run_eval_inline(&expr, &config, &extensions, &run_args, json)?;
+            if exit_code != 0 {
+                return Err(CliError::RunFailed(exit_code));
+            }
+            Ok(())
         }
         CliCommand::Repl {
             config_path,
@@ -3354,5 +3422,63 @@ main! = |argv| match argv {
         assert!(watch_proj.join("src").join("gen").join("main.rs").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_cli_supports_eval_and_run_dash_e_one_liners() {
+        let cmd = parse_cli(&[
+            "eval".to_string(),
+            "--ext=aws,k8s".to_string(),
+            "--json".to_string(),
+            "x = 21\nx * 2".to_string(),
+            "--".to_string(),
+            "alpha".to_string(),
+            "beta".to_string(),
+        ])
+        .expect("parse eval with assignment expression");
+        match cmd {
+            CliCommand::Eval {
+                expr,
+                extensions,
+                json,
+                run_args,
+                ..
+            } => {
+                assert_eq!(expr, "x = 21\nx * 2");
+                assert_eq!(extensions, vec!["aws", "k8s"]);
+                assert!(json);
+                assert_eq!(run_args, vec!["alpha", "beta"]);
+            }
+            other => panic!("expected Eval, got {other:?}"),
+        }
+
+        let cmd = parse_cli(&[
+            "run".to_string(),
+            "-e".to_string(),
+            "1 + 2 == 3".to_string(),
+            "--ext".to_string(),
+            "aws".to_string(),
+        ])
+        .expect("parse run -e");
+        match cmd {
+            CliCommand::Eval {
+                expr,
+                extensions,
+                json,
+                ..
+            } => {
+                assert_eq!(expr, "1 + 2 == 3");
+                assert_eq!(extensions, vec!["aws"]);
+                assert!(!json);
+            }
+            other => panic!("expected Eval from run -e, got {other:?}"),
+        }
+
+        let cmd = parse_cli(&["eval".to_string(), "-5 + 10".to_string()])
+            .expect("parse eval starting with negative number");
+        match cmd {
+            CliCommand::Eval { expr, .. } => assert_eq!(expr, "-5 + 10"),
+            other => panic!("expected Eval, got {other:?}"),
+        }
     }
 }

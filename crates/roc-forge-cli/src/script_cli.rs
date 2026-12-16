@@ -1,6 +1,6 @@
-//! Instant Roc 0.1.0 scripting (`roc-forge run`, `roc-forge repl`, `roc-forge test --engine=eval`).
+//! Instant Roc 0.1.0 scripting (`roc-forge eval`, `roc-forge run`, `roc-forge repl`, `roc-forge test --engine=eval`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead as _, Write as _};
@@ -15,7 +15,14 @@ use roc_forge_script::{
 };
 use roc_forge_wasm::{WasmCompileMode, WasmScriptEngine, compile_wasm};
 
-use crate::extension_host::{discover_installed_extensions, load_enabled_extensions};
+use crate::extension_host::{
+    StdioExtensionClient, discover_installed_extensions, load_enabled_extensions,
+};
+
+/// Built-in CLI host modules automatically imported in `roc-forge eval` and `roc-forge repl`.
+const BUILTIN_CLI_MODULES: &[&str] = &[
+    "Term", "Stdout", "Stderr", "Args", "Env", "Fs", "Path", "Hash",
+];
 
 /// Execution engine selected for `roc-forge run` / `roc-forge test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -273,6 +280,164 @@ fn script_val_display(val: &ScriptValue) -> String {
     match val {
         ScriptValue::Str(s) => s.to_string(),
         other => other.to_string(),
+    }
+}
+
+fn collect_auto_imports(ext_clients: &[StdioExtensionClient]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut modules = Vec::new();
+    for &m in BUILTIN_CLI_MODULES {
+        if seen.insert(m.to_owned()) {
+            modules.push(m.to_owned());
+        }
+    }
+    for client in ext_clients {
+        for m in &client.meta().modules {
+            if seen.insert(m.clone()) {
+                modules.push(m.clone());
+            }
+        }
+    }
+    modules
+}
+
+fn wrap_inline_eval_module(expr_src: &str, auto_imports: &[String]) -> String {
+    let mut user_imports: Vec<&str> = Vec::new();
+    let mut body_lines: Vec<&str> = Vec::new();
+    let mut in_header = true;
+
+    for line in expr_src.lines() {
+        let trimmed = line.trim();
+        if in_header {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with("import ") {
+                user_imports.push(trimmed);
+                continue;
+            }
+            in_header = false;
+        }
+        body_lines.push(line);
+    }
+
+    let user_imported_aliases: BTreeSet<&str> = user_imports
+        .iter()
+        .filter_map(|imp| {
+            let rest = imp.strip_prefix("import ")?.trim();
+            let head = rest.split_whitespace().next()?;
+            Some(head.rsplit('.').next().unwrap_or(head))
+        })
+        .collect();
+
+    let mut src = String::from("module [__eval]\n");
+    for mod_name in auto_imports {
+        if !user_imported_aliases.contains(mod_name.as_str()) {
+            src.push_str("import ext.");
+            src.push_str(mod_name);
+            src.push('\n');
+        }
+    }
+    for imp in &user_imports {
+        src.push_str(imp);
+        src.push('\n');
+    }
+    src.push_str("\n__eval = |args| {\n");
+    if body_lines.iter().all(|l| l.trim().is_empty()) {
+        src.push_str("    {}\n");
+    } else {
+        for line in body_lines {
+            if line.trim().is_empty() {
+                src.push('\n');
+            } else {
+                src.push_str("    ");
+                src.push_str(line);
+                src.push('\n');
+            }
+        }
+    }
+    src.push_str("}\n");
+    src
+}
+
+/// Evaluates an inline Roc 0.1.0 one-liner expression or block instantaneously via `roc-forge-eval`.
+///
+/// Built-in CLI host modules (`Term`, `Fs`, `Env`, `Args`, `Path`, `Hash`, `Stdout`, `Stderr`)
+/// and any explicitly opted-in `--ext` modules are auto-imported without boilerplate; un-enabled
+/// extensions remain strictly out of scope.
+pub fn run_eval_inline(
+    expr_src: &str,
+    config: &ProjectConfig,
+    cli_exts: &[String],
+    run_args: &[String],
+    json_output: bool,
+) -> Result<i32, ScriptError> {
+    let loader = FsModuleLoader::new(Path::new("."), &config.include_dirs);
+    let mut host = build_cli_host(run_args.to_vec());
+    let ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
+    let auto_imports = collect_auto_imports(&ext_clients);
+    let wrapped = wrap_inline_eval_module(expr_src, &auto_imports);
+
+    let ctx = ScriptContext {
+        argv: run_args.to_vec(),
+        ..ScriptContext::default()
+    };
+    let pipeline = ScriptPipeline::from_source("<eval>", &wrapped)
+        .verify(config, config.int64)?
+        .authorize(CapabilityProfile::Unrestricted)?;
+    let mut eval =
+        Evaluator::new(&host, &ctx, EvalBudget::cli_default()).with_module_loader(&loader);
+    let env = eval.load_module(&pipeline)?;
+
+    let argv_val = ScriptValue::list(run_args.iter().map(|a| ScriptValue::str(a.clone())).collect());
+    let outcome = eval.call_function(&env, "__eval", &[argv_val])?;
+
+    if let ScriptValue::Tag { name, payload } = &outcome.value
+        && name.as_ref() == "Err"
+    {
+        if let Some(ScriptValue::Tag {
+            name: inner_name,
+            payload: inner_payload,
+        }) = payload.first()
+            && inner_name.as_ref() == "Exit"
+        {
+            return match inner_payload.first() {
+                Some(ScriptValue::I64(code)) => Ok(i32::try_from(*code).unwrap_or(1)),
+                Some(ScriptValue::U64(code)) => Ok(i32::try_from(*code).unwrap_or(1)),
+                _ => Ok(1),
+            };
+        }
+        if let Some(first) = payload.first() {
+            eprintln!("error: {first}");
+        }
+        return Ok(1);
+    }
+
+    if json_output {
+        let rendered = serde_json::to_string(&outcome.value.to_json()).map_err(|err| {
+            ScriptError::HostError {
+                module: "Cli".to_owned(),
+                function: "json_encode".to_owned(),
+                message: err.to_string(),
+            }
+        })?;
+        println!("{rendered}");
+        return Ok(0);
+    }
+
+    match outcome.value {
+        ScriptValue::Unit => Ok(0),
+        ScriptValue::Tag { name, payload }
+            if name.as_ref() == "Ok"
+                && (payload.is_empty()
+                    || (payload.len() == 1 && matches!(payload[0], ScriptValue::Unit))) =>
+        {
+            Ok(0)
+        }
+        other => {
+            println!("{other}");
+            Ok(0)
+        }
     }
 }
 
@@ -583,9 +748,11 @@ fn parse_cli_scalar(raw: &str) -> ScriptValue {
 
 /// Runs an interactive Roc 0.1.0 REPL loop on stdin/stdout.
 pub fn run_repl(config: &ProjectConfig, cli_exts: &[String]) -> Result<(), ScriptError> {
-    let mut repl = ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Unrestricted);
     let mut host = build_cli_host(Vec::new());
     let ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
+    let auto_imports = collect_auto_imports(&ext_clients);
+    let mut repl = ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Unrestricted)
+        .with_auto_imports(auto_imports);
     let ctx = ScriptContext::default();
 
     if ext_clients.is_empty() {
@@ -728,5 +895,56 @@ pub fn run_ext_list(config: &ProjectConfig) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_inline_eval_lifts_user_imports_and_deduplicates_auto_imports() {
+        let wrapped = wrap_inline_eval_module(
+            "import MyUtil\nimport cli.Fs\nx = 21\nx * 2",
+            &["Term".to_owned(), "Fs".to_owned(), "Aws".to_owned()],
+        );
+        assert!(wrapped.contains("import ext.Term\n"));
+        assert!(wrapped.contains("import ext.Aws\n"));
+        assert!(!wrapped.contains("import ext.Fs\n"));
+        assert!(wrapped.contains("import MyUtil\n"));
+        assert!(wrapped.contains("import cli.Fs\n"));
+        assert!(wrapped.contains("__eval = |args| {\n    x = 21\n    x * 2\n}\n"));
+    }
+
+    #[test]
+    fn run_eval_inline_handles_pure_blocks_args_and_fail_closed_extensions() {
+        let cfg = ProjectConfig::default();
+
+        // Pure expression + multi-line block
+        let code = run_eval_inline("x = 21\nx * 2", &cfg, &[], &[], false).expect("eval block");
+        assert_eq!(code, 0);
+
+        // Bound `args` + `--json`
+        let code = run_eval_inline(
+            "args.len()",
+            &cfg,
+            &[],
+            &["alpha".to_owned(), "beta".to_owned()],
+            true,
+        )
+        .expect("eval args json");
+        assert_eq!(code, 0);
+
+        // Explicit `Err(Exit(7))` propagates exit code cleanly
+        let code = run_eval_inline("Err(Exit(7))", &cfg, &[], &[], false).expect("eval exit");
+        assert_eq!(code, 7);
+
+        // Un-enabled extension MUST fail closed during verification
+        let err = run_eval_inline("Aws.parse_arn(\"arn:aws:s3:::b/k\")", &cfg, &[], &[], false)
+            .expect_err("un-enabled Aws extension must fail closed");
+        assert!(
+            err.to_string().contains("Aws"),
+            "unexpected error: {err}"
+        );
     }
 }
