@@ -8,6 +8,7 @@
 pub mod budget;
 pub mod capability;
 pub mod error;
+pub mod extension;
 pub mod hash;
 pub mod host;
 pub mod pipeline;
@@ -18,6 +19,10 @@ pub use capability::{
     BUILTIN_PURE_MODULES, CapabilityProfile, ScriptTier, verify_module_capabilities,
 };
 pub use error::ScriptError;
+pub use extension::{
+    EXTENSION_PROTOCOL_VERSION, ExtensionFnMeta, ExtensionMeta, ExtensionRequest,
+    ExtensionResponse, ScriptExtension, WireValue,
+};
 pub use hash::sha256_hex;
 pub use host::{HostFn, HostRegistry, RevocationCheck, ScriptContext};
 pub use pipeline::{Authorized, ScriptPipeline, Unverified, Verified};

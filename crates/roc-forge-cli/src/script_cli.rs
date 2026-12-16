@@ -15,6 +15,8 @@ use roc_forge_script::{
 };
 use roc_forge_wasm::{WasmCompileMode, WasmScriptEngine, compile_wasm};
 
+use crate::extension_host::{discover_installed_extensions, load_enabled_extensions};
+
 /// Execution engine selected for `roc-forge run` / `roc-forge test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScriptEngine {
@@ -278,6 +280,7 @@ fn script_val_display(val: &ScriptValue) -> String {
 pub fn run_eval_script(
     input: &Path,
     config: &ProjectConfig,
+    cli_exts: &[String],
     run_args: &[String],
 ) -> Result<i32, ScriptError> {
     let source = fs::read_to_string(input).map_err(|err| ScriptError::HostError {
@@ -296,7 +299,8 @@ pub fn run_eval_script(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let loader = FsModuleLoader::new(&base_dir, &config.include_dirs);
-    let host = build_cli_host(run_args.to_vec());
+    let mut host = build_cli_host(run_args.to_vec());
+    let _ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
     let ctx = ScriptContext {
         argv: run_args.to_vec(),
         ..ScriptContext::default()
@@ -367,8 +371,10 @@ pub fn run_eval_tests(
     files: &[PathBuf],
     config: &ProjectConfig,
     int64_mode: Int64Mode,
+    cli_exts: &[String],
 ) -> Result<bool, ScriptError> {
-    let host = build_cli_host(Vec::new());
+    let mut host = build_cli_host(Vec::new());
+    let _ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
     let ctx = ScriptContext::default();
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;
@@ -576,12 +582,21 @@ fn parse_cli_scalar(raw: &str) -> ScriptValue {
 }
 
 /// Runs an interactive Roc 0.1.0 REPL loop on stdin/stdout.
-pub fn run_repl() -> io::Result<()> {
+pub fn run_repl(config: &ProjectConfig, cli_exts: &[String]) -> Result<(), ScriptError> {
     let mut repl = ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Unrestricted);
-    let host = build_cli_host(Vec::new());
+    let mut host = build_cli_host(Vec::new());
+    let ext_clients = load_enabled_extensions(cli_exts, &config.extensions, &mut host)?;
     let ctx = ScriptContext::default();
 
-    println!("roc-forge repl (Roc 0.1.0 eval engine) — type :help or :quit");
+    if ext_clients.is_empty() {
+        println!("roc-forge repl (Roc 0.1.0 eval engine) — type :help or :quit");
+    } else {
+        let names: Vec<&str> = ext_clients.iter().map(|c| c.meta().name.as_str()).collect();
+        println!(
+            "roc-forge repl (Roc 0.1.0 eval engine, extensions: [{}]) — type :help or :quit",
+            names.join(", ")
+        );
+    }
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut reader = stdin.lock();
@@ -589,9 +604,17 @@ pub fn run_repl() -> io::Result<()> {
 
     loop {
         print!("roc> ");
-        stdout.flush()?;
+        stdout.flush().map_err(|e| ScriptError::HostError {
+            module: "Repl".to_owned(),
+            function: "flush".to_owned(),
+            message: e.to_string(),
+        })?;
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n = reader.read_line(&mut line).map_err(|e| ScriptError::HostError {
+            module: "Repl".to_owned(),
+            function: "read_line".to_owned(),
+            message: e.to_string(),
+        })?;
         if n == 0 {
             println!();
             break;
@@ -614,8 +637,24 @@ pub fn run_repl() -> io::Result<()> {
                     }
                 }
             }
+            ":ext" => {
+                if ext_clients.is_empty() {
+                    println!("(no extensions loaded — launch with `--ext <name>`)");
+                } else {
+                    for c in &ext_clients {
+                        let m = c.meta();
+                        println!(
+                            "  {} v{} — modules=[{}] ({} functions)",
+                            m.name,
+                            m.version,
+                            m.modules.join(", "),
+                            m.functions.len()
+                        );
+                    }
+                }
+            }
             ":help" | ":h" => {
-                println!("Commands: :vars, :reset, :load <file.roc>, :quit");
+                println!("Commands: :vars, :ext, :reset, :load <file.roc>, :quit");
             }
             other if other.starts_with(":load ") => {
                 let path = other.trim_start_matches(":load ").trim();
@@ -649,4 +688,45 @@ pub fn run_repl() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Lists all discovered `roc-forge-ext-*` plugins on `$PATH` / `$HOME/.cargo/bin` / `roc-forge.toml`.
+pub fn run_ext_list(config: &ProjectConfig) {
+    let discovered = discover_installed_extensions(&config.extensions);
+    if discovered.is_empty() {
+        println!(
+            "No roc-forge extensions installed (searched PATH and ~/.cargo/bin for `roc-forge-ext-*`)."
+        );
+        return;
+    }
+    println!("Installed roc-forge extensions ({}):", discovered.len());
+    for ext in discovered {
+        let enabled_mark = if config.extensions.enabled.iter().any(|e| e == &ext.name) {
+            " [enabled in roc-forge.toml]"
+        } else {
+            ""
+        };
+        match ext.manifest {
+            Ok(meta) => {
+                println!(
+                    "  {} v{}{enabled_mark}\n    modules:   {}\n    functions: {}\n    path:      {}",
+                    meta.name,
+                    meta.version,
+                    meta.modules.join(", "),
+                    meta.functions.len(),
+                    ext.path.display()
+                );
+                if !meta.description.is_empty() {
+                    println!("    about:     {}", meta.description);
+                }
+            }
+            Err(err) => {
+                println!(
+                    "  {} (manifest error: {err})\n    path:      {}",
+                    ext.name,
+                    ext.path.display()
+                );
+            }
+        }
+    }
 }

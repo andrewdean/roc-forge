@@ -2,9 +2,9 @@ pub mod config;
 pub mod hir;
 
 pub use config::{
-    ComponentConfig, ComponentTag, ConfigError, DomMode, EmitTarget, ExternBinding,
-    ExternModuleConfig, HtmlEmitConfig, Int64Mode, LightMount, ProjectConfig, to_camel_case,
-    to_pascal_case, to_snake_case,
+    ComponentConfig, ComponentTag, ConfigError, DomMode, EmitTarget, ExtensionsConfig,
+    ExternBinding, ExternModuleConfig, HtmlEmitConfig, Int64Mode, LightMount, ProjectConfig,
+    to_camel_case, to_pascal_case, to_snake_case,
 };
 pub use hir::{
     HirBinding, HirError, HirModule, HirTypeModule, ResolvedImport, is_builtin_runtime_module,
@@ -136,5 +136,22 @@ create_grid = "createGrid"
         assert_eq!(syms["set_value"], ExternBinding::Set("value".into()));
         assert_eq!(syms["parse_json"], ExternBinding::Global("JSON.parse".into()));
         assert_eq!(syms["create_grid"], ExternBinding::Fn("createGrid".into()));
+    }
+
+    #[test]
+    fn parses_opt_in_extensions_config() {
+        let toml = r#"
+[extensions]
+enabled = ["k8s", "custom"]
+
+[extensions.custom]
+path = "/opt/bin/roc-forge-ext-custom"
+"#;
+        let cfg = ProjectConfig::parse_toml(toml).expect("valid extensions config");
+        assert_eq!(cfg.extensions.enabled, vec!["k8s", "custom"]);
+        assert_eq!(
+            cfg.extensions.paths.get("custom").map(String::as_str),
+            Some("/opt/bin/roc-forge-ext-custom")
+        );
     }
 }

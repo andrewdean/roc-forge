@@ -1,3 +1,4 @@
+mod extension_host;
 mod scaffold;
 mod script_cli;
 
@@ -32,8 +33,8 @@ use roc_forge_types::{SemanticDiagnostic, TypedModule, check_semantics, typechec
 use roc_forge_wasm::WasmCompileMode;
 use scaffold::{InitMode, UiPreset, plan_scaffold, sync_std_package, write_scaffold};
 use script_cli::{
-    ScriptEngine, build_wasm_file, parse_wasm_backend, run_eval_script, run_eval_tests, run_repl,
-    run_wasm_script,
+    ScriptEngine, build_wasm_file, parse_wasm_backend, run_eval_script, run_eval_tests,
+    run_ext_list, run_repl, run_wasm_script,
 };
 
 // --- Typestate Compiler Pipeline ---
@@ -145,6 +146,7 @@ enum CliCommand {
         engine: Option<ScriptEngine>,
         int64: Option<Int64Mode>,
         config_path: Option<PathBuf>,
+        extensions: Vec<String>,
     },
     Run {
         input: PathBuf,
@@ -154,9 +156,16 @@ enum CliCommand {
         entry_fn: Option<String>,
         release: bool,
         config_path: Option<PathBuf>,
+        extensions: Vec<String>,
         run_args: Vec<String>,
     },
-    Repl,
+    Repl {
+        config_path: Option<PathBuf>,
+        extensions: Vec<String>,
+    },
+    ExtList {
+        config_path: Option<PathBuf>,
+    },
     Bindgen {
         input: PathBuf,
         module_name: Option<String>,
@@ -280,9 +289,10 @@ USAGE:
   roc-forge build   <file.roc|dir> [--out <dir|bin>] [--emit ts|js|js+dts|test|rs] [--wasm] [--wasm-backend direct|rust-wasip2] [--bin] [--release] [--int64 number|bigint] [--sourcemap] [--config <roc-forge.toml>]
   roc-forge watch   <file.roc|dir> [--out <dir>] [--emit ts|js|js+dts|rs] [--check] [--int64 number|bigint] [--sourcemap] [--interval <ms>] [--exec <cmd>] [--notify <url>] [--config <roc-forge.toml>]
   roc-forge check   <file.roc|dir> [--emit rs] [--config <roc-forge.toml>]
-  roc-forge test    <file.roc|dir> [--emit test|rs] [--engine eval|rs] [--int64 number|bigint] [--config <roc-forge.toml>]
-  roc-forge run     <file.roc> [--engine eval|wasm|rs] [--wasm-backend direct|rust-wasip2] [--fn <name>] [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
-  roc-forge repl
+  roc-forge test    <file.roc|dir> [--emit test|rs] [--engine eval|rs] [--ext <name,...>] [--int64 number|bigint] [--config <roc-forge.toml>]
+  roc-forge run     <file.roc> [--engine eval|wasm|rs] [--ext <name,...>] [--wasm-backend direct|rust-wasip2] [--fn <name>] [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
+  roc-forge repl    [--ext <name,...>] [--config <roc-forge.toml>]
+  roc-forge ext     list [--config <roc-forge.toml>]
   roc-forge bindgen <file.ts|.d.ts> [--module <Name>] [--from <specifier>] [--out <dir>]
 ";
 
@@ -319,6 +329,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     let mut wasm_backend = WasmCompileMode::Direct;
     let mut entry_fn: Option<String> = None;
     let mut release = false;
+    let mut extensions: Vec<String> = Vec::new();
     let mut run_args: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -419,6 +430,15 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             "--fn" => {
                 entry_fn = Some(next_val("--fn", &mut i)?);
             }
+            "--ext" => {
+                let raw = next_val("--ext", &mut i)?;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        extensions.push(trimmed.to_owned());
+                    }
+                }
+            }
             "--release" => {
                 release = true;
             }
@@ -472,7 +492,23 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     }
 
     if sub == "repl" {
-        return Ok(CliCommand::Repl);
+        return Ok(CliCommand::Repl {
+            config_path,
+            extensions,
+        });
+    }
+
+    if sub == "ext" {
+        let action = input
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .unwrap_or("list");
+        return match action {
+            "list" | "ls" => Ok(CliCommand::ExtList { config_path }),
+            other => Err(CliError::Usage(format!(
+                "unknown `ext` subcommand `{other}` (supported: `list`)"
+            ))),
+        };
     }
 
     let input =
@@ -501,6 +537,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             engine,
             int64,
             config_path,
+            extensions,
         }),
         "run" => Ok(CliCommand::Run {
             input,
@@ -510,6 +547,7 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             entry_fn,
             release,
             config_path,
+            extensions,
             run_args,
         }),
         "bindgen" => Ok(CliCommand::Bindgen {
@@ -1219,12 +1257,13 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             engine,
             int64,
             config_path,
+            extensions,
         } => {
             let mut config = load_config(&input, config_path.as_deref())?;
             if engine == Some(ScriptEngine::Eval) {
                 let int64_mode = int64.unwrap_or(config.int64);
                 let files = collect_roc_files(&input)?;
-                let ok = run_eval_tests(&files, &config, int64_mode)?;
+                let ok = run_eval_tests(&files, &config, int64_mode, &extensions)?;
                 if !ok {
                     return Err(CliError::TestFailed(1));
                 }
@@ -1322,6 +1361,7 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             entry_fn,
             release,
             config_path,
+            extensions,
             run_args,
         } => {
             let config = load_config(&input, config_path.as_deref())?;
@@ -1334,7 +1374,7 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             });
             match effective_engine {
                 ScriptEngine::Eval => {
-                    let exit_code = run_eval_script(&input, &config, &run_args)?;
+                    let exit_code = run_eval_script(&input, &config, &extensions, &run_args)?;
                     if exit_code != 0 {
                         return Err(CliError::RunFailed(exit_code));
                     }
@@ -1358,8 +1398,17 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
                 }
             }
         }
-        CliCommand::Repl => {
-            run_repl()?;
+        CliCommand::Repl {
+            config_path,
+            extensions,
+        } => {
+            let config = load_config(Path::new("."), config_path.as_deref())?;
+            run_repl(&config, &extensions)?;
+            Ok(())
+        }
+        CliCommand::ExtList { config_path } => {
+            let config = load_config(Path::new("."), config_path.as_deref())?;
+            run_ext_list(&config);
             Ok(())
         }
     }

@@ -111,6 +111,15 @@ impl HostRegistry {
         host_fn(ctx, args)
     }
 
+    /// Installs an opt-in [`crate::ScriptExtension`], returning its manifest metadata.
+    pub fn install_extension(
+        &mut self,
+        ext: &dyn crate::extension::ScriptExtension,
+    ) -> Result<crate::extension::ExtensionMeta, ScriptError> {
+        ext.register(self)?;
+        Ok(ext.meta())
+    }
+
     /// Lists all registered `(module, function)` pairs.
     pub fn registered_names(&self) -> Vec<(String, String)> {
         self.functions.keys().cloned().collect()

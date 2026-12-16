@@ -17,6 +17,7 @@ roc-forge-codegen = { path = "../roc-forge-codegen" }
 roc-forge-script = { path = "../roc-forge-script" }
 roc-forge-eval = { path = "../roc-forge-eval" }
 roc-forge-wasm = { path = "../roc-forge-wasm" }
+serde_json = "1"
 
 [lints]
 workspace = true

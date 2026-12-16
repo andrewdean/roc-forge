@@ -240,6 +240,15 @@ impl Default for HtmlEmitConfig {
     }
 }
 
+/// Opt-in scripting extension configuration under `[extensions]` in `roc-forge.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtensionsConfig {
+    /// Extension names enabled for scripts in this project (e.g. `enabled = ["k8s"]`).
+    pub enabled: Vec<String>,
+    /// Optional explicit binary paths keyed by extension name (`[extensions.k8s] path = "..."`).
+    pub paths: BTreeMap<String, String>,
+}
+
 /// Parsed `roc-forge.toml` project configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectConfig {
@@ -255,6 +264,8 @@ pub struct ProjectConfig {
     /// Rust crate/module path bindings declared via `[rust.extern.<Mod>]` (`path = "roc_cli_std::fs"`).
     pub rust_externs: BTreeMap<String, String>,
     pub components: Vec<ComponentConfig>,
+    /// Opt-in scripting extensions (`[extensions]`).
+    pub extensions: ExtensionsConfig,
 }
 
 impl Default for ProjectConfig {
@@ -271,6 +282,7 @@ impl Default for ProjectConfig {
             externs: BTreeMap::new(),
             rust_externs: BTreeMap::new(),
             components: Vec::new(),
+            extensions: ExtensionsConfig::default(),
         }
     }
 }
@@ -368,6 +380,22 @@ impl ProjectConfig {
             }
             if let Some(TomlValue::Str(key_attr)) = emit_html.get("key_attr") {
                 cfg.html.key_attr.clone_from(key_attr);
+            }
+        }
+
+        if let Some(ext_sec) = sections.get("extensions")
+            && let Some(TomlValue::Array(list)) = ext_sec.get("enabled")
+        {
+            cfg.extensions.enabled.clone_from(list);
+        }
+        for (sec_name, fields) in &sections {
+            if let Some(ext_name) = sec_name.strip_prefix("extensions.")
+                && !ext_name.is_empty()
+                && let Some(TomlValue::Str(bin_path)) = fields.get("path")
+            {
+                cfg.extensions
+                    .paths
+                    .insert(ext_name.to_owned(), bin_path.clone());
             }
         }
 
