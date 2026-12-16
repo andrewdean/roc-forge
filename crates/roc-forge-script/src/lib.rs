@@ -23,6 +23,8 @@ pub use extension::{
     EXTENSION_PROTOCOL_VERSION, ExtensionFnMeta, ExtensionMeta, ExtensionRequest,
     ExtensionResponse, ScriptExtension, WireValue,
 };
+#[cfg(feature = "stdio-server")]
+pub use extension::serve_extension_stdio;
 pub use hash::sha256_hex;
 pub use host::{HostFn, HostRegistry, RevocationCheck, ScriptContext};
 pub use pipeline::{Authorized, ScriptPipeline, Unverified, Verified};

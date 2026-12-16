@@ -213,6 +213,64 @@ impl ExtensionResponse {
     }
 }
 
+/// Serves any [`ScriptExtension`] over the canonical NDJSON stdio plugin protocol
+/// (`roc-forge-ext-<name>`). Exits cleanly on stdin EOF.
+///
+/// Enabled via the opt-in `stdio-server` Cargo feature so default `roc-forge-script`
+/// builds stay 100% OS-independent and `wasm32-unknown-unknown` clean.
+#[cfg(feature = "stdio-server")]
+pub fn serve_extension_stdio(ext: &dyn ScriptExtension) -> std::io::Result<()> {
+    use std::io::{self, BufRead as _, Write as _};
+
+    let mut registry = HostRegistry::empty();
+    let meta = registry
+        .install_extension(ext)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut line = String::new();
+    let mut reader = stdin.lock();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<ExtensionRequest>(trimmed) {
+            Ok(ExtensionRequest::Manifest { .. }) => ExtensionResponse::Manifest {
+                protocol_version: EXTENSION_PROTOCOL_VERSION,
+                manifest: meta.clone(),
+            },
+            Ok(ExtensionRequest::Call {
+                module,
+                function,
+                args,
+                ctx,
+            }) => {
+                let sv_args: Vec<ScriptValue> =
+                    args.into_iter().map(WireValue::into_script_value).collect();
+                ExtensionResponse::from_result(registry.invoke(&ctx, &module, &function, &sv_args))
+            }
+            Err(err) => ExtensionResponse::Error {
+                code: "ERR_SCRIPT_HOST".to_owned(),
+                message: format!("invalid extension request JSON: {err}"),
+            },
+        };
+        let encoded = serde_json::to_string(&resp)
+            .map_err(|err| io::Error::other(format!("encode extension response: {err}")))?;
+        writeln!(out, "{encoded}")?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

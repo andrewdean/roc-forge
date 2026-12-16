@@ -30,6 +30,7 @@ use roc_forge_hir::{
 };
 use roc_forge_syntax::{ModuleFile, SyntaxError, parse_module};
 use roc_forge_types::{SemanticDiagnostic, TypedModule, check_semantics, typecheck_module};
+use extension_host::{run_ext_build, run_ext_info, run_ext_init, run_ext_install};
 use roc_forge_wasm::WasmCompileMode;
 use scaffold::{InitMode, UiPreset, plan_scaffold, sync_std_package, write_scaffold};
 use script_cli::{
@@ -166,6 +167,25 @@ enum CliCommand {
     ExtList {
         config_path: Option<PathBuf>,
     },
+    ExtInfo {
+        name: String,
+        config_path: Option<PathBuf>,
+    },
+    ExtInit {
+        name: String,
+        dir: PathBuf,
+        force: bool,
+    },
+    ExtBuild {
+        dir: PathBuf,
+        features: Option<String>,
+        ext_bin: Option<String>,
+    },
+    ExtInstall {
+        dir: PathBuf,
+        features: Option<String>,
+        ext_bin: Option<String>,
+    },
     Bindgen {
         input: PathBuf,
         module_name: Option<String>,
@@ -292,7 +312,7 @@ USAGE:
   roc-forge test    <file.roc|dir> [--emit test|rs] [--engine eval|rs] [--ext <name,...>] [--int64 number|bigint] [--config <roc-forge.toml>]
   roc-forge run     <file.roc> [--engine eval|wasm|rs] [--ext <name,...>] [--wasm-backend direct|rust-wasip2] [--fn <name>] [--emit rs] [--release] [--config <roc-forge.toml>] [-- <args...>]
   roc-forge repl    [--ext <name,...>] [--config <roc-forge.toml>]
-  roc-forge ext     list [--config <roc-forge.toml>]
+  roc-forge ext     list | info <name> | init <name> [dir] [--force] | build [dir] [--features <csv>] [--bin <name>] | install [dir] [--features <csv>] [--bin <name>]
   roc-forge bindgen <file.ts|.d.ts> [--module <Name>] [--from <specifier>] [--out <dir>]
 ";
 
@@ -330,6 +350,9 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     let mut entry_fn: Option<String> = None;
     let mut release = false;
     let mut extensions: Vec<String> = Vec::new();
+    let mut features: Option<String> = None;
+    let mut ext_bin: Option<String> = None;
+    let mut extra_positionals: Vec<String> = Vec::new();
     let mut run_args: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -418,7 +441,17 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
                 force = true;
             }
             "--bin" => {
-                bin = true;
+                if sub == "ext" {
+                    ext_bin = Some(next_val("--bin", &mut i)?);
+                } else {
+                    bin = true;
+                }
+            }
+            "--ext-bin" => {
+                ext_bin = Some(next_val("--ext-bin", &mut i)?);
+            }
+            "--features" => {
+                features = Some(next_val("--features", &mut i)?);
             }
             "--wasm" => {
                 wasm = true;
@@ -447,11 +480,16 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             }
             positional => {
                 if input.is_some() {
-                    return Err(CliError::Usage(format!(
-                        "unexpected extra argument `{positional}`"
-                    )));
+                    if sub == "ext" {
+                        extra_positionals.push(positional.to_owned());
+                    } else {
+                        return Err(CliError::Usage(format!(
+                            "unexpected extra argument `{positional}`"
+                        )));
+                    }
+                } else {
+                    input = Some(PathBuf::from(positional));
                 }
-                input = Some(PathBuf::from(positional));
             }
         }
         i += 1;
@@ -505,8 +543,43 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
             .unwrap_or("list");
         return match action {
             "list" | "ls" => Ok(CliCommand::ExtList { config_path }),
+            "info" => {
+                let name = extra_positionals.first().cloned().ok_or_else(|| {
+                    CliError::Usage("`roc-forge ext info` requires an extension <name>".into())
+                })?;
+                Ok(CliCommand::ExtInfo { name, config_path })
+            }
+            "init" => {
+                let name = extra_positionals.first().cloned().ok_or_else(|| {
+                    CliError::Usage("`roc-forge ext init` requires an extension <name>".into())
+                })?;
+                let dir = extra_positionals
+                    .get(1)
+                    .map_or_else(|| PathBuf::from(format!("roc-forge-ext-{name}")), PathBuf::from);
+                Ok(CliCommand::ExtInit { name, dir, force })
+            }
+            "build" => {
+                let dir = extra_positionals
+                    .first()
+                    .map_or_else(|| PathBuf::from("."), PathBuf::from);
+                Ok(CliCommand::ExtBuild {
+                    dir,
+                    features,
+                    ext_bin,
+                })
+            }
+            "install" => {
+                let dir = extra_positionals
+                    .first()
+                    .map_or_else(|| PathBuf::from("."), PathBuf::from);
+                Ok(CliCommand::ExtInstall {
+                    dir,
+                    features,
+                    ext_bin,
+                })
+            }
             other => Err(CliError::Usage(format!(
-                "unknown `ext` subcommand `{other}` (supported: `list`)"
+                "unknown `ext` subcommand `{other}` (supported: `list`, `info`, `init`, `build`, `install`)"
             ))),
         };
     }
@@ -1409,6 +1482,31 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
         CliCommand::ExtList { config_path } => {
             let config = load_config(Path::new("."), config_path.as_deref())?;
             run_ext_list(&config);
+            Ok(())
+        }
+        CliCommand::ExtInfo { name, config_path } => {
+            let config = load_config(Path::new("."), config_path.as_deref())?;
+            run_ext_info(&name, &config.extensions)?;
+            Ok(())
+        }
+        CliCommand::ExtInit { name, dir, force } => {
+            run_ext_init(&name, &dir, force)?;
+            Ok(())
+        }
+        CliCommand::ExtBuild {
+            dir,
+            features,
+            ext_bin,
+        } => {
+            let _ = run_ext_build(&dir, features.as_deref(), ext_bin.as_deref())?;
+            Ok(())
+        }
+        CliCommand::ExtInstall {
+            dir,
+            features,
+            ext_bin,
+        } => {
+            run_ext_install(&dir, features.as_deref(), ext_bin.as_deref())?;
             Ok(())
         }
     }

@@ -326,3 +326,461 @@ fn candidate_search_dirs() -> Vec<PathBuf> {
     }
     dirs
 }
+
+/// Prints detailed metadata and every exported `Module.fn!` of an installed extension.
+pub fn run_ext_info(name: &str, cfg: &ExtensionsConfig) -> Result<(), ScriptError> {
+    let bin = resolve_extension_binary(name, cfg)?;
+    let client = StdioExtensionClient::spawn(name, &bin)?;
+    let meta = client.meta();
+    println!("Extension:   {} v{}", meta.name, meta.version);
+    println!("Binary:      {}", bin.display());
+    println!("Modules:     {}", meta.modules.join(", "));
+    if !meta.description.is_empty() {
+        println!("Description: {}", meta.description);
+    }
+    println!("Functions ({}):", meta.functions.len());
+    for f in &meta.functions {
+        if f.doc.is_empty() {
+            println!("  {}.{}!", f.module, f.function);
+        } else {
+            println!("  {}.{}! — {}", f.module, f.function, f.doc);
+        }
+    }
+    Ok(())
+}
+
+/// Scaffolds a standalone `roc-forge-ext-<name>` Rust crate ready for `roc-forge ext build` / `install`.
+pub fn run_ext_init(name: &str, target_dir: &Path, force: bool) -> Result<(), ScriptError> {
+    let clean = name.trim().to_ascii_lowercase();
+    let valid = !clean.is_empty()
+        && clean
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase())
+        && clean
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !valid {
+        return Err(ScriptError::HostError {
+            module: "ext".to_owned(),
+            function: "init".to_owned(),
+            message: format!(
+                "invalid extension name `{name}` (use lowercase ASCII `[a-z0-9_-]` starting with a-z)"
+            ),
+        });
+    }
+
+    let pkg_name = format!("{EXT_BIN_PREFIX}{clean}");
+    let mod_pascal = roc_forge_hir::to_pascal_case(&clean);
+    let struct_name = format!("{mod_pascal}Extension");
+
+    // Prefer local git checkout of roc-forge if present (matches local workspace setups),
+    // falling back to the versioned crate dependency.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script_dep = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .filter(|root| root.join("crates/roc-forge-script/Cargo.toml").is_file())
+        .map_or_else(
+            || {
+                format!(
+                    "{{ version = \"{}\", features = [\"stdio-server\"] }}",
+                    env!("CARGO_PKG_VERSION")
+                )
+            },
+            |root| {
+                format!(
+                    "{{ path = \"{}\", features = [\"stdio-server\"] }}",
+                    root.join("crates/roc-forge-script").display()
+                )
+            },
+        );
+
+    let cargo_toml = format!(
+        r#"[workspace]
+
+[package]
+name = "{pkg_name}"
+version = "0.1.0"
+edition = "2024"
+description = "Opt-in roc-forge scripting extension `{clean}` ({mod_pascal}.*)"
+
+[[bin]]
+name = "{pkg_name}"
+path = "src/main.rs"
+
+[dependencies]
+roc-forge-script = {script_dep}
+"#
+    );
+
+    let main_rs = format!(
+        r#"//! Opt-in `roc-forge` extension `{clean}` exposing `{mod_pascal}.*` to Roc 0.1.0 scripts.
+//!
+//! Build & verify:  `roc-forge ext build .`
+//! Install locally: `roc-forge ext install .`
+//! Run with Roc:    `roc-forge run --ext={clean} example.roc`
+#![forbid(unsafe_code)]
+
+use std::process::ExitCode;
+
+use roc_forge_script::{{
+    ExtensionFnMeta, ExtensionMeta, HostRegistry, ScriptError, ScriptExtension, ScriptValue,
+    serve_extension_stdio,
+}};
+
+pub struct {struct_name};
+
+impl ScriptExtension for {struct_name} {{
+    fn meta(&self) -> ExtensionMeta {{
+        ExtensionMeta {{
+            name: "{clean}".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            description: "Custom {mod_pascal} scripting extension for roc-forge".to_owned(),
+            modules: vec!["{mod_pascal}".to_owned()],
+            functions: vec![
+                ExtensionFnMeta {{
+                    module: "{mod_pascal}".to_owned(),
+                    function: "ping".to_owned(),
+                    doc: "Returns Ok(\"pong\") to verify extension connectivity".to_owned(),
+                }},
+                ExtensionFnMeta {{
+                    module: "{mod_pascal}".to_owned(),
+                    function: "upper".to_owned(),
+                    doc: "Returns Ok(UPPERCASED) for the provided string argument".to_owned(),
+                }},
+            ],
+        }}
+    }}
+
+    fn register(&self, reg: &mut HostRegistry) -> Result<(), ScriptError> {{
+        reg.register("{mod_pascal}", "ping", |_ctx, _args| {{
+            Ok(ScriptValue::ok(ScriptValue::str("pong")))
+        }});
+        reg.register("{mod_pascal}", "upper", |_ctx, args| {{
+            let text = args
+                .first()
+                .map_or_else(String::new, ScriptValue::to_interp_string);
+            Ok(ScriptValue::ok(ScriptValue::str(text.to_ascii_uppercase())))
+        }});
+        Ok(())
+    }}
+}}
+
+fn main() -> ExitCode {{
+    match serve_extension_stdio(&{struct_name}) {{
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {{
+            eprintln!("{pkg_name} error: {{err}}");
+            ExitCode::FAILURE
+        }}
+    }}
+}}
+
+#[cfg(test)]
+mod tests {{
+    use roc_forge_script::ScriptContext;
+
+    use super::*;
+
+    #[test]
+    fn extension_registers_and_handles_calls() {{
+        let mut reg = HostRegistry::empty();
+        let meta = reg.install_extension(&{struct_name}).expect("install");
+        assert_eq!(meta.name, "{clean}");
+        let res = reg
+            .invoke(
+                &ScriptContext::default(),
+                "{mod_pascal}",
+                "upper!",
+                &[ScriptValue::str("hello")],
+            )
+            .expect("call upper!");
+        assert_eq!(res, ScriptValue::ok(ScriptValue::str("HELLO")));
+    }}
+}}
+"#
+    );
+
+    let roc_forge_toml = format!(
+        "[extensions]\nenabled = [\"{clean}\"]\n"
+    );
+
+    let example_roc = format!(
+        r#"#!/usr/bin/env -S roc-forge run --ext={clean}
+app [main!] {{ ext: platform "{pkg_name}" }}
+
+import ext.{mod_pascal}
+
+main! = |_args| {{
+    pong = {mod_pascal}.ping!("")?
+    shout = {mod_pascal}.upper!("hello from {clean}")?
+    echo!("ping=${{pong}} | upper=${{shout}}")
+    Ok({{}})
+}}
+"#
+    );
+
+    let src_dir = target_dir.join("src");
+    fs::create_dir_all(&src_dir).map_err(|err| ScriptError::HostError {
+        module: "ext".to_owned(),
+        function: "init".to_owned(),
+        message: format!("failed to create `{}`: {err}", src_dir.display()),
+    })?;
+
+    let files = [
+        (target_dir.join("Cargo.toml"), cargo_toml),
+        (src_dir.join("main.rs"), main_rs),
+        (target_dir.join("roc-forge.toml"), roc_forge_toml),
+        (target_dir.join("example.roc"), example_roc),
+    ];
+    for (path, content) in files {
+        if path.exists() && !force {
+            return Err(ScriptError::HostError {
+                module: "ext".to_owned(),
+                function: "init".to_owned(),
+                message: format!(
+                    "`{}` already exists (pass `--force` to overwrite)",
+                    path.display()
+                ),
+            });
+        }
+        fs::write(&path, content).map_err(|err| ScriptError::HostError {
+            module: "ext".to_owned(),
+            function: "init".to_owned(),
+            message: format!("failed to write `{}`: {err}", path.display()),
+        })?;
+        println!("Created {}", path.display());
+    }
+    println!(
+        "\nScaffolded extension `{clean}` in {}.\nNext:\n  roc-forge ext install {}\n  roc-forge run --ext={clean} {}",
+        target_dir.display(),
+        target_dir.display(),
+        target_dir.join("example.roc").display()
+    );
+    Ok(())
+}
+
+/// Builds an extension crate in release mode and verifies its live NDJSON `manifest` handshake.
+pub fn run_ext_build(
+    dir: &Path,
+    features: Option<&str>,
+    bin_override: Option<&str>,
+) -> Result<PathBuf, ScriptError> {
+    let manifest_path = dir.join("Cargo.toml");
+    if !manifest_path.is_file() {
+        return Err(ScriptError::HostError {
+            module: "ext".to_owned(),
+            function: "build".to_owned(),
+            message: format!("missing `{}`", manifest_path.display()),
+        });
+    }
+    let bin_name = resolve_ext_bin_name(&manifest_path, bin_override)?;
+
+    let mut cmd = Command::new("cargo");
+    cmd.arg("build")
+        .arg("--release")
+        .arg("--manifest-path")
+        .arg(&manifest_path)
+        .arg("--bin")
+        .arg(&bin_name);
+    if let Some(feats) = features
+        && !feats.trim().is_empty()
+    {
+        cmd.arg("--features").arg(feats.trim());
+    }
+    let status = cmd.status().map_err(|err| ScriptError::HostError {
+        module: "ext".to_owned(),
+        function: "build".to_owned(),
+        message: format!("failed to invoke cargo build: {err}"),
+    })?;
+    if !status.success() {
+        return Err(ScriptError::HostError {
+            module: "ext".to_owned(),
+            function: "build".to_owned(),
+            message: format!(
+                "cargo build failed with status {}",
+                status.code().unwrap_or(1)
+            ),
+        });
+    }
+
+    let built_bin = locate_built_release_bin(dir, &bin_name)?;
+    let ext_name = bin_name.strip_prefix(EXT_BIN_PREFIX).unwrap_or(&bin_name);
+    let client = StdioExtensionClient::spawn(ext_name, &built_bin)?;
+    let meta = client.meta();
+    println!(
+        "Built & verified `{}` v{} ({} functions in [{}]) at {}",
+        meta.name,
+        meta.version,
+        meta.functions.len(),
+        meta.modules.join(", "),
+        built_bin.display()
+    );
+    Ok(built_bin)
+}
+
+/// Builds and installs an extension binary into `~/.cargo/bin`, then verifies its live handshake.
+pub fn run_ext_install(
+    dir: &Path,
+    features: Option<&str>,
+    bin_override: Option<&str>,
+) -> Result<(), ScriptError> {
+    let manifest_path = dir.join("Cargo.toml");
+    if !manifest_path.is_file() {
+        return Err(ScriptError::HostError {
+            module: "ext".to_owned(),
+            function: "install".to_owned(),
+            message: format!("missing `{}`", manifest_path.display()),
+        });
+    }
+    let bin_name = resolve_ext_bin_name(&manifest_path, bin_override)?;
+
+    let mut cmd = Command::new("cargo");
+    cmd.arg("install")
+        .arg("--path")
+        .arg(dir)
+        .arg("--bin")
+        .arg(&bin_name)
+        .arg("--force");
+    if let Some(feats) = features
+        && !feats.trim().is_empty()
+    {
+        cmd.arg("--features").arg(feats.trim());
+    }
+    let status = cmd.status().map_err(|err| ScriptError::HostError {
+        module: "ext".to_owned(),
+        function: "install".to_owned(),
+        message: format!("failed to invoke cargo install: {err}"),
+    })?;
+    if !status.success() {
+        return Err(ScriptError::HostError {
+            module: "ext".to_owned(),
+            function: "install".to_owned(),
+            message: format!(
+                "cargo install failed with status {}",
+                status.code().unwrap_or(1)
+            ),
+        });
+    }
+
+    let ext_name = bin_name.strip_prefix(EXT_BIN_PREFIX).unwrap_or(&bin_name);
+    let installed_bin = resolve_extension_binary(ext_name, &ExtensionsConfig::default())?;
+    let client = StdioExtensionClient::spawn(ext_name, &installed_bin)?;
+    let meta = client.meta();
+    println!(
+        "Installed & verified `{}` v{} ({} functions in [{}]) at {}\nUse via: roc-forge run --ext={} <script.roc>",
+        meta.name,
+        meta.version,
+        meta.functions.len(),
+        meta.modules.join(", "),
+        installed_bin.display(),
+        meta.name
+    );
+    Ok(())
+}
+
+fn resolve_ext_bin_name(manifest_path: &Path, explicit: Option<&str>) -> Result<String, ScriptError> {
+    if let Some(name) = explicit {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Ok(if trimmed.starts_with(EXT_BIN_PREFIX) {
+                trimmed.to_owned()
+            } else {
+                format!("{EXT_BIN_PREFIX}{trimmed}")
+            });
+        }
+    }
+    let raw = fs::read_to_string(manifest_path).map_err(|err| ScriptError::HostError {
+        module: "ext".to_owned(),
+        function: "manifest".to_owned(),
+        message: format!("failed to read `{}`: {err}", manifest_path.display()),
+    })?;
+    let mut found_bins: Vec<String> = Vec::new();
+    let mut in_bin = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == "[[bin]]" {
+            in_bin = true;
+            continue;
+        }
+        if t.starts_with('[') {
+            in_bin = false;
+            continue;
+        }
+        if in_bin
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim() == "name"
+        {
+            let name = v.trim().trim_matches('"').to_owned();
+            if name.starts_with(EXT_BIN_PREFIX) {
+                found_bins.push(name);
+            }
+        }
+    }
+    if found_bins.len() == 1 {
+        return Ok(found_bins.remove(0));
+    }
+    if found_bins.len() > 1 {
+        return Err(ScriptError::HostError {
+            module: "ext".to_owned(),
+            function: "manifest".to_owned(),
+            message: format!(
+                "multiple extension binaries found in `{}` ({}); specify `--ext-bin <name>`",
+                manifest_path.display(),
+                found_bins.join(", ")
+            ),
+        });
+    }
+    // Fallback to `[package] name` if it starts with `roc-forge-ext-`.
+    let mut in_pkg = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == "[package]" {
+            in_pkg = true;
+            continue;
+        }
+        if t.starts_with('[') {
+            in_pkg = false;
+            continue;
+        }
+        if in_pkg
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim() == "name"
+        {
+            let name = v.trim().trim_matches('"').to_owned();
+            if name.starts_with(EXT_BIN_PREFIX) {
+                return Ok(name);
+            }
+        }
+    }
+    Err(ScriptError::HostError {
+        module: "ext".to_owned(),
+        function: "manifest".to_owned(),
+        message: format!(
+            "no `{EXT_BIN_PREFIX}*` binary found in `{}`; pass `--ext-bin <name>`",
+            manifest_path.display()
+        ),
+    })
+}
+
+fn locate_built_release_bin(dir: &Path, bin_name: &str) -> Result<PathBuf, ScriptError> {
+    let mut cur = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    for _ in 0..4 {
+        let cand = cur.join("target").join("release").join(bin_name);
+        if cand.is_file() {
+            return Ok(cand);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    Err(ScriptError::HostError {
+        module: "ext".to_owned(),
+        function: "build".to_owned(),
+        message: format!(
+            "built binary `{bin_name}` not found under `{}/target/release/`",
+            dir.display()
+        ),
+    })
+}

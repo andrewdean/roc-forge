@@ -6,6 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 description = "Shared WIT-aligned value model, capability profiles, execution budgets, and typestate verification pipeline for roc-forge scripting engines (eval & WASM)"
 
+[features]
+default = []
+# Enables `serve_extension_stdio` for standalone `roc-forge-ext-<name>` binaries (keep disabled on wasm32).
+stdio-server = []
+
 [dependencies]
 roc-forge-hir = { path = "../roc-forge-hir" }
 roc-forge-syntax = { path = "../roc-forge-syntax" }
