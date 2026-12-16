@@ -32,6 +32,8 @@ pub mod cedar_ext;
 pub mod csv_doc;
 #[cfg(feature = "data")]
 pub mod datagen;
+#[cfg(feature = "data")]
+pub mod datagen_advanced;
 #[cfg(all(feature = "script-host", feature = "data"))]
 pub mod data_ext;
 pub mod datetime;

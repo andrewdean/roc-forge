@@ -15,6 +15,12 @@ use roc_forge_script::{
 
 use crate::arrow_ipc::arrow_ref_to_sv;
 use crate::datagen::{self, ColSpecDoc, GeneratedAsset, ParquetGenResult, VectorPoint};
+use crate::datagen_advanced::{self, OdcsTableSpec};
+#[cfg(feature = "lakehouse")]
+use crate::datagen_advanced::{
+    AnomalyRule, RegimeShift, RelationalTableDef, TimeSeriesSpec, generate_from_odcs_file,
+    generate_relational_tables, generate_timeseries_batches, inject_anomalies_batches,
+};
 #[cfg(feature = "lakehouse")]
 use crate::lakehouse::{
     ColumnSchema, DeltaCommitEntry, DeltaWriteSummary, FileWriteSummary, IcebergSnapshotEntry,
@@ -59,6 +65,18 @@ impl ScriptExtension for DataExtension {
             },
             ExtensionFnMeta {
                 module: "DataGen".to_owned(),
+                function: "generate_stream_chunks".to_owned(),
+                doc: "Generate a bounded-RAM sequence of continuous Arrow IPC chunk files for streaming into Kafka/Pg/Flight/Delta"
+                    .to_owned(),
+            },
+            ExtensionFnMeta {
+                module: "DataGen".to_owned(),
+                function: "odcs_specs".to_owned(),
+                doc: "Parse an ODCS v2/v3 YAML/JSON data contract into inferred synthetic column specs"
+                    .to_owned(),
+            },
+            ExtensionFnMeta {
+                module: "DataGen".to_owned(),
                 function: "generate_vectors".to_owned(),
                 doc: "Generate deterministic L2-normalized embedding points ready for Qdrant.upsert!"
                     .to_owned(),
@@ -77,12 +95,38 @@ impl ScriptExtension for DataExtension {
 
         #[cfg(feature = "lakehouse")]
         {
-            functions.push(ExtensionFnMeta {
-                module: "DataGen".to_owned(),
-                function: "generate_table".to_owned(),
-                doc: "Generate deterministic Arrow batches in memory and return a Data.* table handle"
-                    .to_owned(),
-            });
+            functions.extend([
+                ExtensionFnMeta {
+                    module: "DataGen".to_owned(),
+                    function: "generate_table".to_owned(),
+                    doc: "Generate deterministic Arrow batches in memory and return a Data.* table handle"
+                        .to_owned(),
+                },
+                ExtensionFnMeta {
+                    module: "DataGen".to_owned(),
+                    function: "generate_relational".to_owned(),
+                    doc: "Generate correlated multi-table datasets with fk:/fk_zipf:/derived:/conditional: returning { table: handle }"
+                        .to_owned(),
+                },
+                ExtensionFnMeta {
+                    module: "DataGen".to_owned(),
+                    function: "generate_timeseries".to_owned(),
+                    doc: "Generate multi-series time-series with seasonality, regime shifts, and labeled anomalies"
+                        .to_owned(),
+                },
+                ExtensionFnMeta {
+                    module: "DataGen".to_owned(),
+                    function: "inject_anomalies".to_owned(),
+                    doc: "Inject DQ faults (null_spike, duplicates, outliers, corrupt_values, late_arrival) non-destructively"
+                        .to_owned(),
+                },
+                ExtensionFnMeta {
+                    module: "DataGen".to_owned(),
+                    function: "from_odcs".to_owned(),
+                    doc: "Generate synthetic Arrow table handle directly from an ODCS v2/v3 YAML/JSON data contract"
+                        .to_owned(),
+                },
+            ]);
             modules.push("Data".to_owned());
             let data_fns: &[(&str, &str)] = &[
                 (
@@ -251,6 +295,28 @@ fn register_datagen(reg: &mut HostRegistry) {
         ))
     });
 
+    reg.register("DataGen", "generate_stream_chunks", |_ctx, args| {
+        let out_dir = arg_str(args, 0);
+        let total_rows = arg_u64(args, 1);
+        let chunk_rows = arg_u64(args, 2);
+        let master_seed = arg_u64(args, 3);
+        let col_specs = parse_col_spec_pairs(args.get(4));
+        Ok(res_to_sv(
+            datagen::generate_stream_chunks(out_dir, total_rows, chunk_rows, master_seed, col_specs)
+                .map(|refs| {
+                    ScriptValue::list(refs.iter().map(arrow_ref_to_sv).collect())
+                }),
+        ))
+    });
+
+    reg.register("DataGen", "odcs_specs", |_ctx, args| {
+        let path = arg_str(args, 0);
+        Ok(res_to_sv(
+            datagen_advanced::parse_odcs_contract_file(&path)
+                .map(|tables| ScriptValue::list(tables.into_iter().map(odcs_spec_to_sv).collect())),
+        ))
+    });
+
     reg.register("DataGen", "generate_vectors", |_ctx, args| {
         let count = arg_u64(args, 0);
         let dim = usize::try_from(arg_u64(args, 1)).unwrap_or(0);
@@ -292,6 +358,54 @@ fn register_lakehouse(reg: &mut HostRegistry, session: &LakehouseSession) {
         let col_specs = parse_col_spec_pairs(args.get(3));
         let res = datagen::generate_batches(total_rows, row_group_size, master_seed, col_specs)
             .and_then(|(schema, batches)| s.insert(TableSlot { schema, batches }))
+            .map(ScriptValue::U64);
+        Ok(res_to_sv(res))
+    });
+
+    let s = session.clone();
+    reg.register("DataGen", "generate_relational", move |_ctx, args| {
+        let seed = arg_u64(args, 0);
+        let defs = parse_relational_defs(args.get(1));
+        let res = generate_relational_tables(seed, &defs).and_then(|tables| {
+            let mut out: BTreeMap<Arc<str>, ScriptValue> = BTreeMap::new();
+            for (name, (schema, batches)) in tables {
+                let id = s.insert(TableSlot { schema, batches })?;
+                out.insert(Arc::from(name), ScriptValue::U64(id));
+            }
+            Ok(ScriptValue::record(out))
+        });
+        Ok(res_to_sv(res))
+    });
+
+    let s = session.clone();
+    reg.register("DataGen", "generate_timeseries", move |_ctx, args| {
+        let res = parse_timeseries_spec(args.first())
+            .and_then(|spec| generate_timeseries_batches(&spec))
+            .and_then(|(schema, batches)| s.insert(TableSlot { schema, batches }))
+            .map(ScriptValue::U64);
+        Ok(res_to_sv(res))
+    });
+
+    let s = session.clone();
+    reg.register("DataGen", "inject_anomalies", move |_ctx, args| {
+        let handle = arg_u64(args, 0);
+        let seed = arg_u64(args, 1);
+        let rules = parse_anomaly_rules(args.get(2));
+        let res = s
+            .get(handle)
+            .and_then(|slot| inject_anomalies_batches(&slot.schema, &slot.batches, seed, &rules))
+            .and_then(|(schema, batches)| s.insert(TableSlot { schema, batches }))
+            .map(ScriptValue::U64);
+        Ok(res_to_sv(res))
+    });
+
+    let s = session.clone();
+    reg.register("DataGen", "from_odcs", move |_ctx, args| {
+        let path = arg_str(args, 0);
+        let rows = arg_u64(args, 1);
+        let seed = arg_u64(args, 2);
+        let res = generate_from_odcs_file(&path, rows, seed)
+            .and_then(|(_, schema, batches)| s.insert(TableSlot { schema, batches }))
             .map(ScriptValue::U64);
         Ok(res_to_sv(res))
     });
@@ -708,6 +822,187 @@ fn col_spec_doc_to_sv(d: ColSpecDoc) -> ScriptValue {
         ("description", ScriptValue::str(d.description)),
         ("example", ScriptValue::str(d.example)),
     ])
+}
+
+fn odcs_spec_to_sv(t: OdcsTableSpec) -> ScriptValue {
+    record([
+        ("table", ScriptValue::str(t.table)),
+        ("physical_name", ScriptValue::str(t.physical_name)),
+        (
+            "columns",
+            ScriptValue::list(
+                t.columns
+                    .into_iter()
+                    .map(|(n, s)| ScriptValue::tuple(vec![ScriptValue::str(n), ScriptValue::str(s)]))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+#[cfg(feature = "lakehouse")]
+fn sv_f64(v: &ScriptValue) -> Option<f64> {
+    match v {
+        ScriptValue::F64(f) => Some(*f),
+        #[allow(clippy::cast_precision_loss)]
+        ScriptValue::I64(i) => Some(*i as f64),
+        #[allow(clippy::cast_precision_loss)]
+        ScriptValue::U64(u) => Some(*u as f64),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "lakehouse")]
+fn sv_i64(v: &ScriptValue) -> Option<i64> {
+    match v {
+        ScriptValue::I64(i) => Some(*i),
+        ScriptValue::U64(u) => i64::try_from(*u).ok(),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "lakehouse")]
+fn sv_u64(v: &ScriptValue) -> Option<u64> {
+    match v {
+        ScriptValue::U64(u) => Some(*u),
+        ScriptValue::I64(i) => u64::try_from(*i).ok(),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "lakehouse")]
+fn parse_relational_defs(arg: Option<&ScriptValue>) -> Vec<RelationalTableDef> {
+    let Some(ScriptValue::List(items)) = arg else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let ScriptValue::Record(map) = item else {
+                return None;
+            };
+            let name = map.get("name").map(sv_str)?;
+            let rows = map.get("rows").and_then(sv_u64).unwrap_or(0);
+            let columns = parse_col_spec_pairs(map.get("columns"));
+            Some(RelationalTableDef {
+                name,
+                rows,
+                columns,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "lakehouse")]
+fn parse_timeseries_spec(arg: Option<&ScriptValue>) -> Result<TimeSeriesSpec, String> {
+    let Some(ScriptValue::Record(map)) = arg else {
+        return Err("DataGen.generate_timeseries! expects a spec record".to_owned());
+    };
+    let series: Vec<String> = match map.get("series") {
+        Some(ScriptValue::List(items)) => items.iter().map(sv_str).collect(),
+        _ => vec!["S1".to_owned()],
+    };
+    let start_ms = if let Some(iso_val) = map.get("start_iso") {
+        let iso = sv_str(iso_val);
+        let ts: jiff::Timestamp = iso
+            .parse()
+            .map_err(|e| format!("generate_timeseries invalid start_iso `{iso}`: {e}"))?;
+        ts.as_millisecond()
+    } else {
+        map.get("start_ms")
+            .and_then(sv_i64)
+            .unwrap_or(1_735_689_600_000)
+    };
+    let step_ms = map.get("step_ms").and_then(sv_i64).unwrap_or(60_000);
+    let points = map.get("points").and_then(sv_u64).unwrap_or(100);
+    let seed = map.get("seed").and_then(sv_u64).unwrap_or(42);
+    let base_value = map.get("base_value").and_then(sv_f64).unwrap_or(100.0);
+    let drift = map.get("drift").and_then(sv_f64).unwrap_or(0.0);
+    let volatility = map.get("volatility").and_then(sv_f64).unwrap_or(1.0);
+    let seasonality_amp = map.get("seasonality_amp").and_then(sv_f64).unwrap_or(0.0);
+    let seasonality_period = map
+        .get("seasonality_period")
+        .and_then(sv_f64)
+        .unwrap_or(24.0);
+    let anomaly_rate = map.get("anomaly_rate").and_then(sv_f64).unwrap_or(0.0);
+
+    let regimes: Vec<RegimeShift> = match map.get("regimes") {
+        Some(ScriptValue::List(items)) => items
+            .iter()
+            .filter_map(|item| {
+                let ScriptValue::Record(rm) = item else {
+                    return None;
+                };
+                Some(RegimeShift {
+                    at_step: rm.get("at_step").and_then(sv_u64).unwrap_or(0),
+                    drift_delta: rm.get("drift_delta").and_then(sv_f64).unwrap_or(0.0),
+                    vol_mult: rm.get("vol_mult").and_then(sv_f64).unwrap_or(1.0),
+                    level_shift: rm.get("level_shift").and_then(sv_f64).unwrap_or(0.0),
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    Ok(TimeSeriesSpec {
+        series,
+        start_ms,
+        step_ms,
+        points,
+        seed,
+        base_value,
+        drift,
+        volatility,
+        seasonality_amp,
+        seasonality_period,
+        regimes,
+        anomaly_rate,
+    })
+}
+
+#[cfg(feature = "lakehouse")]
+fn parse_anomaly_rules(arg: Option<&ScriptValue>) -> Vec<AnomalyRule> {
+    let Some(ScriptValue::List(items)) = arg else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let ScriptValue::Record(map) = item else {
+                return None;
+            };
+            let kind = map.get("kind").map(sv_str).unwrap_or_default();
+            let rate = map.get("rate").and_then(sv_f64).unwrap_or(0.05);
+            match kind.as_str() {
+                "null_spike" => Some(AnomalyRule::NullSpike {
+                    column: map.get("column").map(sv_str).unwrap_or_default(),
+                    rate,
+                }),
+                "duplicates" => Some(AnomalyRule::Duplicates { rate }),
+                "outliers" => Some(AnomalyRule::Outliers {
+                    column: map.get("column").map(sv_str).unwrap_or_default(),
+                    rate,
+                    factor: map.get("factor").and_then(sv_f64).unwrap_or(10.0),
+                }),
+                "corrupt_values" => Some(AnomalyRule::CorruptValues {
+                    column: map.get("column").map(sv_str).unwrap_or_default(),
+                    rate,
+                    bad_value: map
+                        .get("bad_value")
+                        .map_or_else(|| "CORRUPT".to_owned(), sv_str),
+                }),
+                "late_arrival" => Some(AnomalyRule::LateArrival {
+                    column: map.get("column").map(sv_str).unwrap_or_default(),
+                    rate,
+                    delay_ms: map
+                        .get("delay_ms")
+                        .and_then(sv_i64)
+                        .unwrap_or(86_400_000),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 fn parquet_res_to_sv(r: ParquetGenResult) -> ScriptValue {

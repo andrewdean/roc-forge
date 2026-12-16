@@ -112,6 +112,12 @@ pub fn column_specs_catalog() -> Vec<ColSpecDoc> {
             example: "(\"trade_id\", \"seq_id:TRD-\")",
         },
         ColSpecDoc {
+            spec: "seq_int:start:step",
+            arrow_type: "Int64",
+            description: "Monotonic unique integer sequence (ideal for integer primary keys)",
+            example: "(\"id\", \"seq_int:1:1\")",
+        },
+        ColSpecDoc {
             spec: "uuid",
             arrow_type: "Utf8",
             description: "Deterministic RFC-4122 v4 UUID string",
@@ -147,10 +153,34 @@ pub fn column_specs_catalog() -> Vec<ColSpecDoc> {
             description: "Wraps any column spec above and injects <pct>% real Arrow NULLs",
             example: "(\"lei\", \"nullable:5:utf8:LEI\")",
         },
+        ColSpecDoc {
+            spec: "fk:parent.col",
+            arrow_type: "Same as parent",
+            description: "Uniform foreign key sampled from a parent table (generate_relational!)",
+            example: "(\"party_id\", \"fk:counterparties.party_id\")",
+        },
+        ColSpecDoc {
+            spec: "fk_zipf:parent.col:alpha",
+            arrow_type: "Same as parent",
+            description: "Power-law Zipfian foreign key (realistic whale/Pareto skew)",
+            example: "(\"party_id\", \"fk_zipf:counterparties.party_id:1.3\")",
+        },
+        ColSpecDoc {
+            spec: "derived:op:colA:colB",
+            arrow_type: "Float64 / Utf8",
+            description: "Correlated column math (mul, add, sub, bps, concat) in generate_relational!",
+            example: "(\"notional\", \"derived:mul:qty:price\")",
+        },
+        ColSpecDoc {
+            spec: "conditional:col:k1=v1|*=def",
+            arrow_type: "Utf8",
+            description: "Conditional value derived from another column in generate_relational!",
+            example: "(\"ccy\", \"conditional:region:US=USD|EU=EUR|UK=GBP|*=USD\")",
+        },
     ]
 }
 
-const fn item_seed(master_seed: u64, index: u64) -> u64 {
+pub(crate) const fn item_seed(master_seed: u64, index: u64) -> u64 {
     let mut z = master_seed ^ index.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -158,12 +188,12 @@ const fn item_seed(master_seed: u64, index: u64) -> u64 {
 }
 
 #[derive(Debug, Clone)]
-struct FastRng {
+pub(crate) struct FastRng {
     state: u64,
 }
 
 impl FastRng {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self {
             state: if seed == 0 {
                 0xA076_1D64_78BD_642F
@@ -173,7 +203,7 @@ impl FastRng {
         }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -181,14 +211,14 @@ impl FastRng {
         z ^ (z >> 31)
     }
 
-    fn next_f64_unit(&mut self) -> f64 {
+    pub(crate) fn next_f64_unit(&mut self) -> f64 {
         let bits = self.next_u64() >> 11;
         #[allow(clippy::cast_precision_loss)]
         let val = (bits as f64) * (1.0 / ((1u64 << 53) as f64));
         val
     }
 
-    fn next_normal(&mut self, mean: f64, stddev: f64) -> f64 {
+    pub(crate) fn next_normal(&mut self, mean: f64, stddev: f64) -> f64 {
         let u1 = self.next_f64_unit().max(1e-12);
         let u2 = self.next_f64_unit();
         let z0 = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
@@ -250,6 +280,7 @@ enum ColKind {
     TimestampMs { base_ms: i64, step_ms: i64 },
     Date32 { base_days: i32, span_days: i32 },
     SeqId { prefix: String },
+    SeqInt { start: i64, step: i64 },
     Uuid,
     Categorical { values: Vec<String> },
     WeightedCategorical { cumulative: Vec<(u64, String)>, total: u64 },
@@ -320,6 +351,10 @@ fn parse_col_kind(name: &str, spec: &str) -> Result<ColKind, String> {
         }
         "seq_id" => Ok(ColKind::SeqId {
             prefix: parts.get(1).copied().unwrap_or("ID-").to_owned(),
+        }),
+        "seq_int" => Ok(ColKind::SeqInt {
+            start: parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(1),
+            step: parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(1),
         }),
         "uuid" => Ok(ColKind::Uuid),
         "cat" => {
@@ -410,7 +445,7 @@ fn build_schema(cols: &[ColSpec]) -> SchemaRef {
         .iter()
         .map(|c| {
             let dt = match c.kind {
-                ColKind::Int64 { .. } => DataType::Int64,
+                ColKind::Int64 { .. } | ColKind::SeqInt { .. } => DataType::Int64,
                 ColKind::Float64 { .. }
                 | ColKind::Normal { .. }
                 | ColKind::LogNormal { .. } => DataType::Float64,
@@ -573,6 +608,35 @@ fn build_column_array(
                 .collect();
             Arc::new(StringArray::from(vals))
         }
+        ColKind::SeqInt { start, step } => {
+            if null_pct == 0 {
+                let vals: Vec<i64> = (0..rows_in_group)
+                    .map(|i| {
+                        let global_i = row_start + u64::try_from(i).unwrap_or(0);
+                        let delta = i64::try_from(global_i)
+                            .unwrap_or(i64::MAX)
+                            .saturating_mul(*step);
+                        start.saturating_add(delta)
+                    })
+                    .collect();
+                Arc::new(Int64Array::from(vals))
+            } else {
+                let vals: Vec<Option<i64>> = (0..rows_in_group)
+                    .map(|i| {
+                        if rng.is_null(null_pct) {
+                            None
+                        } else {
+                            let global_i = row_start + u64::try_from(i).unwrap_or(0);
+                            let delta = i64::try_from(global_i)
+                                .unwrap_or(i64::MAX)
+                                .saturating_mul(*step);
+                            Some(start.saturating_add(delta))
+                        }
+                    })
+                    .collect();
+                Arc::new(Int64Array::from(vals))
+            }
+        }
         ColKind::Uuid => {
             let vals: Vec<Option<String>> = (0..rows_in_group)
                 .map(|_| (!rng.is_null(null_pct)).then(|| rng.next_uuid_v4()))
@@ -686,6 +750,32 @@ pub fn generate_ipc(
 ) -> Result<ArrowRef, String> {
     let (schema, batches) = generate_batches(total_rows, row_group_size, master_seed, col_specs)?;
     write_batches_ipc(&out_path, &schema, &batches)
+}
+
+/// Generate a bounded-RAM sequence of deterministic Arrow 58 IPC chunk files with continuous
+/// non-overlapping row offsets (`seq_id`, `seq_int`, `timestamp_ms`), ready to stream into
+/// `Kafka.produce_from_ipc!`, `Pg.copy_from_ipc!`, `Flight.do_put_from_ipc!`, or `Data.write_delta!`.
+pub fn generate_stream_chunks(
+    out_dir: String,
+    total_rows: u64,
+    chunk_rows: u64,
+    master_seed: u64,
+    col_specs: Vec<(String, String)>,
+) -> Result<Vec<ArrowRef>, String> {
+    let cols = parse_col_specs(col_specs)?;
+    let step = if chunk_rows == 0 { 50_000 } else { chunk_rows }.max(1);
+    let schema = build_schema(&cols);
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("generate_stream_chunks mkdir `{out_dir}`: {e}"))?;
+    let num_chunks = total_rows.div_ceil(step);
+    let mut refs = Vec::with_capacity(usize::try_from(num_chunks).unwrap_or(0));
+    for chunk_idx in 0..num_chunks {
+        let batch = synth_group_batch(&cols, &schema, master_seed, chunk_idx, step, total_rows)?;
+        let chunk_path = format!("{out_dir}/chunk-{chunk_idx:05}.arrow");
+        let r = write_batches_ipc(&chunk_path, &schema, &[batch])?;
+        refs.push(r);
+    }
+    Ok(refs)
 }
 
 /// Generate deterministic L2-normalized embedding vectors ready for `Qdrant.upsert!`.

@@ -24,6 +24,7 @@ arrow-ipc = [
 ]
 data = [
     "arrow-ipc",
+    "dep:arrow-select",
     "dep:parquet",
     "dep:crc32fast",
     "dep:flate2",
@@ -101,6 +102,7 @@ arrow-csv = { version = "58", optional = true }
 arrow-ipc = { version = "58", optional = true }
 arrow-json = { version = "58", optional = true }
 arrow-schema = { version = "58", optional = true }
+arrow-select = { version = "58", optional = true }
 crc32fast = { version = "1.4", optional = true }
 datafusion = { version = "53.1", optional = true }
 deltalake = { version = "0.32.3", default-features = false, features = ["datafusion", "s3"], optional = true }

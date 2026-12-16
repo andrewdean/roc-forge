@@ -6499,6 +6499,7 @@ dependencies = [
  "arrow-ipc",
  "arrow-json",
  "arrow-schema",
+ "arrow-select",
  "aws-config",
  "aws-credential-types",
  "aws-sdk-cloudwatchlogs",
