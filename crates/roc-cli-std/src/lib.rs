@@ -19,6 +19,8 @@ pub mod assert;
 pub mod aws;
 #[cfg(all(feature = "script-host", feature = "aws"))]
 pub mod aws_ext;
+#[cfg(feature = "script-host")]
+pub mod basic_cli;
 #[cfg(feature = "http")]
 pub mod bench;
 #[cfg(feature = "cedar")]

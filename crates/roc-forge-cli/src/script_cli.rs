@@ -46,9 +46,11 @@ impl FromStr for ScriptEngine {
     }
 }
 
-/// Filesystem-backed `ModuleLoader` resolving sibling `.roc` imports from a root directory.
+/// Filesystem-backed `ModuleLoader` resolving sibling `.roc` imports from a root directory
+/// and embedded pure-Roc `basic-cli` shims for the script's platform alias (e.g. `pf.*`).
 pub struct FsModuleLoader {
     roots: Vec<PathBuf>,
+    basic_cli_alias: Option<String>,
 }
 
 impl FsModuleLoader {
@@ -60,7 +62,17 @@ impl FsModuleLoader {
                 roots.push(candidate);
             }
         }
-        Self { roots }
+        Self {
+            roots,
+            basic_cli_alias: Some("pf".to_owned()),
+        }
+    }
+
+    /// Configures the `basic-cli` package alias detected from the entry script's `app` header.
+    #[must_use]
+    pub fn with_basic_cli_source(mut self, source: &str) -> Self {
+        self.basic_cli_alias = roc_cli_std::basic_cli::detect_basic_cli_alias(source);
+        self
     }
 }
 
@@ -80,6 +92,14 @@ impl ModuleLoader for FsModuleLoader {
         Err(ScriptError::UndefinedSymbol {
             name: format!("module `{import_path}` (searched {})", self.roots.len()),
         })
+    }
+
+    fn load_package_source(&self, package: &str, module: &str) -> Option<String> {
+        if self.basic_cli_alias.as_deref() == Some(package) {
+            roc_cli_std::basic_cli::lookup_basic_cli_module(module).map(str::to_owned)
+        } else {
+            None
+        }
     }
 }
 
@@ -201,6 +221,15 @@ pub fn run_eval_inline(
         }) = payload.first()
             && inner_name.as_ref() == "Exit"
         {
+            if let Some(msg) = inner_payload.get(1) {
+                let text = match msg {
+                    ScriptValue::Str(s) => s.to_string(),
+                    other => other.to_string(),
+                };
+                if !text.is_empty() {
+                    eprintln!("{text}");
+                }
+            }
             return match inner_payload.first() {
                 Some(ScriptValue::I64(code)) => Ok(i32::try_from(*code).unwrap_or(1)),
                 Some(ScriptValue::U64(code)) => Ok(i32::try_from(*code).unwrap_or(1)),
@@ -263,7 +292,7 @@ pub fn run_eval_script(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let loader = FsModuleLoader::new(&base_dir, &config.include_dirs);
+    let loader = FsModuleLoader::new(&base_dir, &config.include_dirs).with_basic_cli_source(&source);
     let mut host = build_cli_host(run_args.to_vec());
     let _ext_clients = load_enabled_extensions(ext_policy, &config.extensions, &mut host)?;
     let ctx = ScriptContext {
@@ -313,6 +342,15 @@ pub fn run_eval_script(
             }) = payload.first()
                 && inner_name.as_ref() == "Exit"
             {
+                if let Some(msg) = inner_payload.get(1) {
+                    let text = match msg {
+                        ScriptValue::Str(s) => s.to_string(),
+                        other => other.to_string(),
+                    };
+                    if !text.is_empty() {
+                        eprintln!("{text}");
+                    }
+                }
                 match inner_payload.first() {
                     Some(ScriptValue::I64(code)) => return Ok(i32::try_from(*code).unwrap_or(1)),
                     Some(ScriptValue::U64(code)) => return Ok(i32::try_from(*code).unwrap_or(1)),
@@ -371,7 +409,7 @@ pub fn run_eval_tests(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        let loader = FsModuleLoader::new(&base_dir, &config.include_dirs);
+        let loader = FsModuleLoader::new(&base_dir, &config.include_dirs).with_basic_cli_source(&source);
         let mut eval =
             Evaluator::new(&host, &ctx, EvalBudget::cli_default()).with_module_loader(&loader);
         let report = eval.run_expects(&pipeline)?;

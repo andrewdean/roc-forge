@@ -37,6 +37,7 @@ pub enum ResolvedImport {
     RocModule {
         alias: String,
         import_path: String,
+        package: Option<String>,
         exposing: Vec<String>,
     },
     ExternJs {
@@ -145,16 +146,19 @@ fn resolve_import(decl: &ImportDecl, config: &ProjectConfig) -> ResolvedImport {
         return ResolvedImport::BuiltinRuntime { alias };
     }
 
-    let import_path = match &decl.path {
-        roc_forge_syntax::ast::ImportPath::Package { module, .. } => format!("./{module}.js"),
+    let (package, import_path) = match &decl.path {
+        roc_forge_syntax::ast::ImportPath::Package { package, module } => {
+            (Some(package.clone()), format!("./{module}.js"))
+        }
         roc_forge_syntax::ast::ImportPath::Local { segments } => {
-            format!("./{}.js", segments.join("/"))
+            (None, format!("./{}.js", segments.join("/")))
         }
     };
 
     ResolvedImport::RocModule {
         alias,
         import_path,
+        package,
         exposing: decl.exposing.clone(),
     }
 }

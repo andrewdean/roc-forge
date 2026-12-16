@@ -15,10 +15,17 @@ use crate::env::{ClosureVal, Env, Val};
 use crate::pattern::match_pattern;
 use crate::stdlib::{call_std_module, call_value_method};
 
-/// Trait allowing multi-module Roc script imports to resolve sibling `.roc` files.
+/// Trait allowing multi-module Roc script imports to resolve sibling `.roc` files and
+/// embedded pure-Roc platform shims (such as Roc `basic-cli`).
 pub trait ModuleLoader {
     /// Loads source text for a local module import path (e.g. `"Domain/Utils"`).
     fn load_source(&self, import_path: &str) -> Result<String, ScriptError>;
+
+    /// Optionally loads an embedded package module (e.g. `package = "pf"`, `module = "File"`).
+    /// Returning `None` falls through to `Val::HostModule`.
+    fn load_package_source(&self, _package: &str, _module: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Default no-op module loader (used for single-file / embedded scripts).
@@ -185,14 +192,22 @@ impl<'a> Evaluator<'a> {
                 ResolvedImport::RocModule {
                     alias,
                     import_path,
+                    package,
                     exposing,
                 } => {
                     let clean_path = import_path
                         .trim_start_matches("./")
                         .trim_end_matches(".js");
-                    if let Some(loader) = self.module_loader
-                        && let Ok(dep_src) = loader.load_source(clean_path)
-                    {
+                    let loaded_src = match package.as_deref() {
+                        Some("host") => None,
+                        Some(pkg) => self
+                            .module_loader
+                            .and_then(|loader| loader.load_package_source(pkg, clean_path)),
+                        None => self
+                            .module_loader
+                            .and_then(|loader| loader.load_source(clean_path).ok()),
+                    };
+                    if let Some(dep_src) = loaded_src {
                         let dep_pipe = ScriptPipeline::from_source(alias.clone(), dep_src)
                             .verify(&self.project_config, Int64Mode::Number)?
                             .authorize(profile.clone())?;
@@ -220,7 +235,7 @@ impl<'a> Evaluator<'a> {
                             }
                         }
                     } else {
-                        // Package capability import (`cli.Fs`, `ops.Term`, `host.Kv`) or registered host module.
+                        // Package capability import (`cli.Fs`, `ops.Term`, `host.Fs`) or registered host module.
                         env.define(alias.clone(), Val::HostModule(Arc::from(alias.as_str())));
                     }
                 }

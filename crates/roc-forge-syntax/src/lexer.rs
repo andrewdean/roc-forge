@@ -122,39 +122,39 @@ impl<'a> Scanner<'a> {
             }
         }
         let text = &self.src[start..self.pos];
-        let kind = match text {
-            "_" => TokenKind::Underscore,
-            "import" => TokenKind::KwImport,
-            "app" => TokenKind::KwApp,
-            "platform" => TokenKind::KwPlatform,
-            "module" => TokenKind::KwModule,
-            "if" => TokenKind::KwIf,
-            "else" => TokenKind::KwElse,
-            "match" => TokenKind::KwMatch,
-            "var" => TokenKind::KwVar,
-            "for" => TokenKind::KwFor,
-            "in" => TokenKind::KwIn,
-            "while" => TokenKind::KwWhile,
-            "break" => TokenKind::KwBreak,
-            "return" => TokenKind::KwReturn,
-            "expect" => TokenKind::KwExpect,
-            "and" => TokenKind::KwAnd,
-            "or" => TokenKind::KwOr,
-            "as" => TokenKind::KwAs,
-            "exposing" => TokenKind::KwExposing,
-            "requires" => TokenKind::KwRequires,
-            "exposes" => TokenKind::KwExposes,
-            "packages" => TokenKind::KwPackages,
-            "provides" => TokenKind::KwProvides,
-            "targets" => TokenKind::KwTargets,
-            "where" => TokenKind::KwWhere,
-            _ => {
-                // Support Roc 0.1.0 effectful identifier suffix `!` (e.g. `main!`, `read_utf8!`),
-                // without colliding with `!=`.
-                if self.peek() == Some(b'!') && self.peek_at(1) != Some(b'=') {
-                    self.pos += 1;
-                }
-                TokenKind::LowerIdent(self.src[start..self.pos].to_string())
+        // Support Roc 0.1.0 effectful identifier suffix `!` (e.g. `main!`, `var!`, `read_utf8!`)
+        // without colliding with `!=` or keywords like `var`.
+        let kind = if text != "_" && self.peek() == Some(b'!') && self.peek_at(1) != Some(b'=') {
+            self.pos += 1;
+            TokenKind::LowerIdent(self.src[start..self.pos].to_string())
+        } else {
+            match text {
+                "_" => TokenKind::Underscore,
+                "import" => TokenKind::KwImport,
+                "app" => TokenKind::KwApp,
+                "platform" => TokenKind::KwPlatform,
+                "module" => TokenKind::KwModule,
+                "if" => TokenKind::KwIf,
+                "else" => TokenKind::KwElse,
+                "match" => TokenKind::KwMatch,
+                "var" => TokenKind::KwVar,
+                "for" => TokenKind::KwFor,
+                "in" => TokenKind::KwIn,
+                "while" => TokenKind::KwWhile,
+                "break" => TokenKind::KwBreak,
+                "return" => TokenKind::KwReturn,
+                "expect" => TokenKind::KwExpect,
+                "and" => TokenKind::KwAnd,
+                "or" => TokenKind::KwOr,
+                "as" => TokenKind::KwAs,
+                "exposing" => TokenKind::KwExposing,
+                "requires" => TokenKind::KwRequires,
+                "exposes" => TokenKind::KwExposes,
+                "packages" => TokenKind::KwPackages,
+                "provides" => TokenKind::KwProvides,
+                "targets" => TokenKind::KwTargets,
+                "where" => TokenKind::KwWhere,
+                _ => TokenKind::LowerIdent(text.to_string()),
             }
         };
         Token::new(kind, self.span_from(start))

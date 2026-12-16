@@ -1650,6 +1650,10 @@ fn expr_as_upper_path(expr: &Spanned<Expr>) -> Option<Vec<String>> {
 
 fn desugar_pipe(lhs: Spanned<Expr>, rhs: Spanned<Expr>, span: Span) -> Spanned<Expr> {
     match rhs.node {
+        Expr::Try(inner) => Spanned::new(
+            Expr::Try(Box::new(desugar_pipe(lhs, *inner, span))),
+            span,
+        ),
         Expr::Call { callee, mut args } => {
             args.insert(0, lhs);
             Spanned::new(Expr::Call { callee, args }, span)

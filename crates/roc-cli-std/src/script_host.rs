@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::io::{self, BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +36,7 @@ pub const BUILTIN_CLI_MODULES: &[&str] = &[
     "Term",
     "Stdout",
     "Stderr",
+    "Stdin",
     "Args",
     "Assert",
     "Bench",
@@ -276,6 +277,29 @@ fn register_term_and_stdio(reg: &mut HostRegistry, policy: &CliHostPolicy) {
         let _ = io::stderr().flush();
         Ok(ScriptValue::ok(ScriptValue::Unit))
     });
+
+    // Stdin (Roc basic-cli compatibility)
+    reg.register("Stdin", "line", |_ctx, _vals| {
+        let mut buf = String::new();
+        let stdin = io::stdin();
+        match stdin.lock().read_line(&mut buf) {
+            Ok(0) => Ok(ScriptValue::err(ScriptValue::tag("End", Vec::new()))),
+            Ok(_) => {
+                while buf.ends_with('\n') || buf.ends_with('\r') {
+                    buf.pop();
+                }
+                Ok(ScriptValue::ok(ScriptValue::str(buf)))
+            }
+            Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
+        }
+    });
+    reg.register("Stdin", "bytes", |_ctx, _vals| {
+        let mut buf = Vec::new();
+        match io::stdin().read_to_end(&mut buf) {
+            Ok(_) => Ok(ScriptValue::ok(ScriptValue::Bytes(Arc::from(buf)))),
+            Err(err) => Ok(ScriptValue::err(ScriptValue::str(err.to_string()))),
+        }
+    });
 }
 
 fn register_args(reg: &mut HostRegistry, policy: &CliHostPolicy) {
@@ -425,6 +449,14 @@ fn register_fs(reg: &mut HostRegistry, policy: &CliHostPolicy) {
     });
 
     let p = policy.clone();
+    reg.register("Fs", "write_bytes", move |_ctx, vals| {
+        let target = arg_str(vals, 0);
+        p.check_fs_path(&target)?;
+        let bytes = vals.get(1).map_or_else(Vec::new, sv_to_bytes);
+        Ok(res_unit(cli_fs::write_bytes(target, bytes)))
+    });
+
+    let p = policy.clone();
     reg.register("Fs", "write_atomic", move |_ctx, vals| {
         let target = arg_str(vals, 0);
         p.check_fs_path(&target)?;
@@ -520,6 +552,27 @@ fn register_fs(reg: &mut HostRegistry, policy: &CliHostPolicy) {
         let target = arg_str(vals, 0);
         p.check_fs_path(&target)?;
         Ok(res_unit(cli_fs::mkdir_all(target)))
+    });
+
+    let p = policy.clone();
+    reg.register("Fs", "create_dir", move |_ctx, vals| {
+        let target = arg_str(vals, 0);
+        p.check_fs_path(&target)?;
+        Ok(res_unit(cli_fs::create_dir(target)))
+    });
+
+    let p = policy.clone();
+    reg.register("Fs", "remove_dir", move |_ctx, vals| {
+        let target = arg_str(vals, 0);
+        p.check_fs_path(&target)?;
+        Ok(res_unit(cli_fs::remove_dir(target)))
+    });
+
+    let p = policy.clone();
+    reg.register("Fs", "remove_dir_all", move |_ctx, vals| {
+        let target = arg_str(vals, 0);
+        p.check_fs_path(&target)?;
+        Ok(res_unit(cli_fs::remove_dir_all(target)))
     });
 
     let p = policy.clone();
@@ -836,6 +889,10 @@ fn register_proc(reg: &mut HostRegistry) {
         let spec = sv_to_cmd_spec(vals.first());
         Ok(cmd_spec_to_sv(&cli_proc::with_inherit_io(spec)))
     });
+    reg.register("Proc", "with_clear_envs", |_ctx, vals| {
+        let spec = sv_to_cmd_spec(vals.first());
+        Ok(cmd_spec_to_sv(&cli_proc::with_clear_envs(spec)))
+    });
     reg.register("Proc", "which", |_ctx, vals| {
         let bin = arg_str(vals, 0);
         match cli_proc::which(bin) {
@@ -943,6 +1000,13 @@ fn register_sys_and_time(reg: &mut HostRegistry) {
     });
     reg.register("Sys", "hostname", |_ctx, _vals| {
         Ok(res_to_sv(posix::hostname(()).map(ScriptValue::str)))
+    });
+    reg.register("Sys", "exe_path", |_ctx, _vals| {
+        Ok(res_to_sv(
+            env::current_exe()
+                .map(|p| ScriptValue::str(p.to_string_lossy().into_owned()))
+                .map_err(|e| format!("current_exe: {e}")),
+        ))
     });
 
     reg.register("Time", "now_ms", |_ctx, _vals| {
@@ -1435,6 +1499,7 @@ fn cmd_spec_to_sv(spec: &cli_proc::CmdSpec) -> ScriptValue {
         ),
         ("env", ScriptValue::list(env_list)),
         ("inherit_io", ScriptValue::Bool(spec.inherit_io)),
+        ("clear_envs", ScriptValue::Bool(spec.clear_envs)),
     ])
 }
 
@@ -1453,12 +1518,14 @@ fn sv_to_cmd_spec(val: Option<&ScriptValue>) -> cli_proc::CmdSpec {
         .filter(|s| !s.is_empty());
     let env_pairs = extract_kv_pairs(map.get("env"));
     let inherit_io = matches!(map.get("inherit_io"), Some(ScriptValue::Bool(true)));
+    let clear_envs = matches!(map.get("clear_envs"), Some(ScriptValue::Bool(true)));
     cli_proc::CmdSpec {
         program,
         args: argv,
         cwd,
         env: env_pairs,
         inherit_io,
+        clear_envs,
     }
 }
 
@@ -2009,6 +2076,12 @@ pub fn run_roc_cli_script(
             }) = payload.first()
                 && inner.as_ref() == "Exit"
             {
+                if let Some(msg) = inner_payload.get(1) {
+                    let rendered = sv_to_string(msg);
+                    if !rendered.is_empty() {
+                        eprintln!("{rendered}");
+                    }
+                }
                 return Ok(match inner_payload.first() {
                     Some(ScriptValue::I64(c)) => i32::try_from(*c).unwrap_or(1),
                     Some(ScriptValue::U64(c)) => i32::try_from(*c).unwrap_or(1),

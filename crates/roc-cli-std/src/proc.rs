@@ -9,6 +9,7 @@ pub struct CmdSpec {
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
     pub inherit_io: bool,
+    pub clear_envs: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub fn cmd(program: String, args: Vec<String>) -> CmdSpec {
         cwd: None,
         env: Vec::new(),
         inherit_io: false,
+        clear_envs: false,
     }
 }
 
@@ -42,6 +44,11 @@ pub fn with_env(mut spec: CmdSpec, extra: Vec<(String, String)>) -> CmdSpec {
 
 pub fn with_inherit_io(mut spec: CmdSpec) -> CmdSpec {
     spec.inherit_io = true;
+    spec
+}
+
+pub fn with_clear_envs(mut spec: CmdSpec) -> CmdSpec {
+    spec.clear_envs = true;
     spec
 }
 
@@ -61,6 +68,9 @@ pub fn run(spec: CmdSpec) -> Result<ProcOutput, String> {
     command.args(&spec.args);
     if let Some(dir) = &spec.cwd {
         command.current_dir(dir);
+    }
+    if spec.clear_envs {
+        command.env_clear();
     }
     for (k, v) in &spec.env {
         command.env(k, v);

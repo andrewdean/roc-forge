@@ -20,6 +20,10 @@ pub fn write_utf8(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content).map_err(|e| format!("write `{path}`: {e}"))
 }
 
+pub fn write_bytes(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    std::fs::write(&path, bytes).map_err(|e| format!("write `{path}`: {e}"))
+}
+
 pub fn write_atomic(path: String, content: String) -> Result<(), String> {
     let target = std::path::Path::new(&path);
     if let Some(parent) = target.parent()
@@ -71,6 +75,18 @@ pub fn list_dir(path: String) -> Result<Vec<String>, String> {
 
 pub fn mkdir_all(path: String) -> Result<(), String> {
     std::fs::create_dir_all(&path).map_err(|e| format!("mkdir_all `{path}`: {e}"))
+}
+
+pub fn create_dir(path: String) -> Result<(), String> {
+    std::fs::create_dir(&path).map_err(|e| format!("create_dir `{path}`: {e}"))
+}
+
+pub fn remove_dir(path: String) -> Result<(), String> {
+    std::fs::remove_dir(&path).map_err(|e| format!("remove_dir `{path}`: {e}"))
+}
+
+pub fn remove_dir_all(path: String) -> Result<(), String> {
+    std::fs::remove_dir_all(&path).map_err(|e| format!("remove_dir_all `{path}`: {e}"))
 }
 
 pub fn copy(from: String, to: String) -> Result<u64, String> {

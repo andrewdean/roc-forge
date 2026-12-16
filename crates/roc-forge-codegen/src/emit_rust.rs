@@ -282,6 +282,7 @@ impl RustEmitter {
                     alias,
                     import_path,
                     exposing,
+                    ..
                 } if !matches!(alias.as_str(), "Html" | "Attr") => {
                     let trimmed = import_path
                         .trim_start_matches("./")

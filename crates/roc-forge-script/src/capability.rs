@@ -87,12 +87,14 @@ pub fn verify_module_capabilities(
                 }
             }
             ResolvedImport::RocModule {
-                alias, import_path, ..
+                alias,
+                import_path,
+                package,
+                ..
             } => {
-                // Package imports (`pf.Fs`, `cli.Http`, `host.Kv`) arrive as `RocModule` when not
-                // explicitly mapped in `roc-forge.toml`; enforce capability checks on any package-style import.
-                let is_package_import = import_path.contains('.');
-                if is_package_import && !profile.permits_host_module(alias) {
+                // Package imports (`pf.File`, `cli.Http`, `host.Fs`) arrive as `RocModule` when not
+                // explicitly mapped in `roc-forge.toml`; enforce capability checks on any package import.
+                if package.is_some() && !profile.permits_host_module(alias) {
                     return Err(ScriptError::CapabilityDenied {
                         module: alias.clone(),
                         reason: format!(
