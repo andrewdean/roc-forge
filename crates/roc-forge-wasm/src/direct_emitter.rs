@@ -105,8 +105,11 @@ pub fn compile_direct_wasm(pipeline: &ScriptPipeline<Authorized>) -> Result<Wasm
         });
     }
 
-    // 2. Identify 1-arg scalar functions eligible for automatic vectorized batch wrappers.
+    // 2. Identify scalar functions eligible for automatic vectorized batch wrappers:
+    //    - 1-arg homogeneous functions emit legacy `<fn>_batch_f64` / `<fn>_batch_i64`
+    //    - Any 1..=8 arg primitive function emits `<fn>_batch_cols(desc_ptr: i32, out_ptr: i32, len: i32)`
     let mut batch_wrappers: Vec<(usize, String, ScalarTy, u32)> = Vec::new();
+    let mut multi_batch_wrappers: Vec<(usize, String, u32)> = Vec::new();
     let mut next_fn_idx = user_fn_base + u32::try_from(fn_metas.len()).unwrap_or(0);
     for (idx, meta) in fn_metas.iter().enumerate() {
         if meta.params.len() == 1 && meta.params[0].1 == meta.ret {
@@ -115,6 +118,12 @@ pub fn compile_direct_wasm(pipeline: &ScriptPipeline<Authorized>) -> Result<Wasm
                 ScalarTy::I64 => "batch_i64",
             };
             batch_wrappers.push((idx, format!("{}_{suffix}", meta.name), meta.ret, next_fn_idx));
+            next_fn_idx += 1;
+        }
+    }
+    for (idx, meta) in fn_metas.iter().enumerate() {
+        if (1..=8).contains(&meta.params.len()) {
+            multi_batch_wrappers.push((idx, format!("{}_batch_cols", meta.name), next_fn_idx));
             next_fn_idx += 1;
         }
     }
@@ -217,12 +226,20 @@ pub fn compile_direct_wasm(pipeline: &ScriptPipeline<Authorized>) -> Result<Wasm
         codes.function(&body_fn);
     }
 
-    // Vectorized batch wrapper functions
+    // Vectorized 1-arg batch wrapper functions (legacy)
     for (meta_idx, export_name, scalar_ty, batch_fn_idx) in &batch_wrappers {
         let target_wasm_idx = fn_metas[*meta_idx].wasm_fn_idx;
         functions.function(batch_ty_idx);
         exports.export(export_name, ExportKind::Func, *batch_fn_idx);
         codes.function(&emit_batch_wrapper_fn(target_wasm_idx, *scalar_ty));
+    }
+
+    // Vectorized multi-column batch wrapper functions: `<fn>_batch_cols(desc_ptr, out_ptr, len)`
+    for (meta_idx, export_name, batch_fn_idx) in &multi_batch_wrappers {
+        let meta = &fn_metas[*meta_idx];
+        functions.function(batch_ty_idx);
+        exports.export(export_name, ExportKind::Func, *batch_fn_idx);
+        codes.function(&emit_multi_batch_wrapper_fn(meta));
     }
 
     let mut module = Module::new();
@@ -461,6 +478,100 @@ fn emit_batch_wrapper_fn(target_wasm_idx: u32, scalar_ty: ScalarTy) -> Function 
             f.instruction(&Instruction::I64Load(mem_arg));
             f.instruction(&Instruction::Call(target_wasm_idx));
             f.instruction(&Instruction::I64Store(mem_arg));
+        }
+    }
+
+    // i = i + 1; continue
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Const(1));
+    f.instruction(&Instruction::I32Add);
+    f.instruction(&Instruction::LocalSet(3));
+    f.instruction(&Instruction::Br(0));
+
+    f.instruction(&Instruction::End); // loop
+    f.instruction(&Instruction::End); // block
+    f.instruction(&Instruction::End); // func
+    f
+}
+
+/// Emits `<fn>_batch_cols(desc_ptr: i32, out_ptr: i32, len: i32)` vectorized multi-column loop.
+///
+/// `desc_ptr` points to `N` packed `i32` linear-memory pointers `[col0_ptr, col1_ptr, ...]`,
+/// where each column holds `len` 8-byte values (`f64` or `i64` in little-endian layout).
+fn emit_multi_batch_wrapper_fn(meta: &FnMeta) -> Function {
+    // params: 0 = desc_ptr, 1 = out_ptr, 2 = len
+    // locals: 3 = i (i32), 4 = byte_off (i32), 5..(5 + N) = cached col_k_ptr (i32)
+    let arity = u32::try_from(meta.params.len()).unwrap_or(0);
+    let mut f = Function::new([(2 + arity, ValType::I32)]);
+
+    let ptr_mem = MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    };
+    let val_mem = MemArg {
+        offset: 0,
+        align: 3,
+        memory_index: 0,
+    };
+
+    // Hoist column base pointers out of the hot loop: local[5 + k] = *(desc_ptr + 4 * k)
+    for k in 0..arity {
+        f.instruction(&Instruction::LocalGet(0));
+        if k > 0 {
+            f.instruction(&Instruction::I32Const(i32::try_from(k * 4).unwrap_or(0)));
+            f.instruction(&Instruction::I32Add);
+        }
+        f.instruction(&Instruction::I32Load(ptr_mem));
+        f.instruction(&Instruction::LocalSet(5 + k));
+    }
+
+    f.instruction(&Instruction::I32Const(0));
+    f.instruction(&Instruction::LocalSet(3));
+
+    f.instruction(&Instruction::Block(BlockType::Empty));
+    f.instruction(&Instruction::Loop(BlockType::Empty));
+
+    // if i >= len { break }
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::LocalGet(2));
+    f.instruction(&Instruction::I32GeS);
+    f.instruction(&Instruction::BrIf(1));
+
+    // byte_off = i << 3
+    f.instruction(&Instruction::LocalGet(3));
+    f.instruction(&Instruction::I32Const(3));
+    f.instruction(&Instruction::I32Shl);
+    f.instruction(&Instruction::LocalSet(4));
+
+    // Push destination address: out_ptr + byte_off
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::LocalGet(4));
+    f.instruction(&Instruction::I32Add);
+
+    // Push each column argument k in order
+    for (k, (_, param_ty)) in meta.params.iter().enumerate() {
+        let local_idx = 5 + u32::try_from(k).unwrap_or(0);
+        f.instruction(&Instruction::LocalGet(local_idx));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::I32Add);
+        match param_ty {
+            ScalarTy::F64 => {
+                f.instruction(&Instruction::F64Load(val_mem));
+            }
+            ScalarTy::I64 => {
+                f.instruction(&Instruction::I64Load(val_mem));
+            }
+        }
+    }
+
+    f.instruction(&Instruction::Call(meta.wasm_fn_idx));
+    match meta.ret {
+        ScalarTy::F64 => {
+            f.instruction(&Instruction::F64Store(val_mem));
+        }
+        ScalarTy::I64 => {
+            f.instruction(&Instruction::I64Store(val_mem));
         }
     }
 

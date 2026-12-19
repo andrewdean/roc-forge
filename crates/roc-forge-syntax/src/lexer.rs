@@ -555,6 +555,9 @@ impl<'a> Scanner<'a> {
                 if self.peek() == Some(b'>') {
                     self.pos += 1;
                     TokenKind::PipeGt
+                } else if self.peek() == Some(b'?') && self.peek_at(1) == Some(b'>') {
+                    self.pos += 2;
+                    TokenKind::PipeTryGt
                 } else {
                     TokenKind::Pipe
                 }

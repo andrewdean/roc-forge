@@ -17,7 +17,10 @@ pub mod engine;
 pub mod rust_wasip2;
 
 pub use direct_emitter::compile_direct_wasm;
-pub use engine::{CompiledWasm, WasmExecOutcome, WasmScriptEngine, is_wasm_component};
+pub use engine::{
+    CompiledWasm, CoreBatchOutput, CoreBatchReturn, CoreColumnSlice, WasmExecOutcome,
+    WasmInstancePool, WasmScriptEngine, is_wasm_component,
+};
 pub use rust_wasip2::{
     ExportedFnSpec, RustParamKind, RustReturnKind, WasmArtifact, WasmCompileMode,
     compile_rust_wasip2,
@@ -314,6 +317,194 @@ compute = |a, b| a * b + 7
             )
             .expect("component compute");
         assert_eq!(comp_num.value, ScriptValue::I64(49));
-        assert!(WIT_CONTRACT.contains("package roc-forge:script@0.2.0;"));
+        assert!(WIT_CONTRACT.contains("package roc-forge:script@0.3.0;"));
+        assert!(WIT_CONTRACT.contains("world data-udf-v2"));
+        assert!(WIT_CONTRACT.contains("world hosted-procedure"));
+    }
+
+    #[test]
+    fn direct_wasm_multi_column_batch_and_instance_pool_reuse() {
+        let src = r"
+module [risk_adjusted_notional]
+
+risk_adjusted_notional : F64, I64, F64 -> F64
+risk_adjusted_notional = |notional, rating_tier, spread_bps| {
+    haircut = match rating_tier {
+        1 => 0.02
+        2 => 0.05
+        3 => 0.12
+        _ => 0.25
+    }
+    liq_penalty = if spread_bps > 50.0 { (spread_bps - 50.0) * 0.0005 } else { 0.0 }
+    effective = 1.0 - haircut - liq_penalty
+    if effective < 0.0 { 0.0 } else { notional * effective }
+}
+";
+        let cfg = ProjectConfig::default();
+        let pipeline = ScriptPipeline::from_source("RiskAdjusted", src)
+            .verify(&cfg, Int64Mode::Number)
+            .expect("verify")
+            .authorize(CapabilityProfile::Pure)
+            .expect("authorize");
+
+        let artifact = compile_direct_wasm(&pipeline).expect("direct wasm");
+        let engine = WasmScriptEngine::new().expect("wasmtime engine");
+        let budget = EvalBudget::data_udf_default();
+
+        let notionals = [100_000.0, 250_000.0, 500_000.0, 1_000_000.0];
+        let tiers = [1i64, 2, 3, 5];
+        let spreads = [20.0, 50.0, 90.0, 150.0];
+
+        let (out1, fuel1) = engine
+            .call_core_batch_cols(
+                &artifact.bytes,
+                "risk_adjusted_notional_batch_cols",
+                &[
+                    CoreColumnSlice::F64(&notionals),
+                    CoreColumnSlice::I64(&tiers),
+                    CoreColumnSlice::F64(&spreads),
+                ],
+                CoreBatchReturn::F64,
+                budget,
+            )
+            .expect("batch_cols call 1");
+        assert!(fuel1 > 0);
+        assert_eq!(engine.instance_pool().idle_instances(), 1);
+
+        // Second call reuses warm pooled instance with zero cross-call leakage.
+        let (out2, _fuel2) = engine
+            .call_core_batch_cols(
+                &artifact.bytes,
+                "risk_adjusted_notional_batch_cols",
+                &[
+                    CoreColumnSlice::F64(&notionals),
+                    CoreColumnSlice::I64(&tiers),
+                    CoreColumnSlice::F64(&spreads),
+                ],
+                CoreBatchReturn::F64,
+                budget,
+            )
+            .expect("batch_cols call 2");
+        assert_eq!(out1, out2);
+        assert_eq!(engine.instance_pool().idle_instances(), 1);
+
+        let CoreBatchOutput::F64(vals) = out1 else {
+            panic!("expected F64 batch output");
+        };
+        assert_eq!(vals.len(), 4);
+        // Differential check against eval oracle for every row
+        let host = HostRegistry::empty();
+        let ctx = ScriptContext::default();
+        for i in 0..4 {
+            let eval_out = eval_module_function(
+                "RiskAdjusted",
+                src,
+                "risk_adjusted_notional",
+                &[
+                    ScriptValue::F64(notionals[i]),
+                    ScriptValue::I64(tiers[i]),
+                    ScriptValue::F64(spreads[i]),
+                ],
+                CapabilityProfile::Pure,
+                &host,
+                &ctx,
+                budget,
+            )
+            .expect("eval oracle");
+            let ScriptValue::F64(expected) = eval_out.value else {
+                panic!("expected F64 from eval");
+            };
+            assert!(
+                (vals[i] - expected).abs() < 1e-6,
+                "row {i}: wasm={} != eval={}",
+                vals[i],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn wasip2_component_marshals_typed_roc_records_and_lists_end_to_end() {
+        let src = r"
+module [map_portfolio_split, merge_portfolio_state]
+
+TradeRow : {
+    tier : I64,
+    notional : F64,
+}
+
+PortfolioState : {
+    gross_notional : F64,
+    risk_adj_notional : F64,
+    trade_count : I64,
+}
+
+map_portfolio_split : List(TradeRow) -> PortfolioState
+map_portfolio_split = |rows| {
+    var $gross = 0.0
+    var $risk_adj = 0.0
+    var $count = 0
+    for r in rows {
+        haircut = if r.tier <= 2 { 0.04 } else { 0.15 }
+        $gross = $gross + r.notional
+        $risk_adj = $risk_adj + (r.notional * (1.0 - haircut))
+        $count = $count + 1
+    }
+    { gross_notional: $gross, risk_adj_notional: $risk_adj, trade_count: $count }
+}
+
+merge_portfolio_state : PortfolioState, PortfolioState -> PortfolioState
+merge_portfolio_state = |a, b| {
+    gross_notional: a.gross_notional + b.gross_notional,
+    risk_adj_notional: a.risk_adj_notional + b.risk_adj_notional,
+    trade_count: a.trade_count + b.trade_count,
+}
+";
+        let cfg = ProjectConfig::default();
+        let pipeline = ScriptPipeline::from_source("PortfolioWasiP2", src)
+            .verify(&cfg, Int64Mode::Number)
+            .expect("verify")
+            .authorize(CapabilityProfile::Pure)
+            .expect("authorize");
+
+        let artifact =
+            compile_wasm(&pipeline, &cfg, WasmCompileMode::RustWasiP2).expect("compile wasip2");
+        assert!(artifact.is_component, "expected WASI P2 component binary");
+
+        let engine = WasmScriptEngine::new().expect("engine");
+        let budget = EvalBudget {
+            max_steps: 20_000_000,
+            max_memory_bytes: 32 * 1024 * 1024,
+            ..EvalBudget::pure_default()
+        };
+
+        let split1 = ScriptValue::from_json(&serde_json::json!([
+            {"tier": 1, "notional": 1000.0},
+            {"tier": 3, "notional": 2000.0},
+        ]));
+        let split2 = ScriptValue::from_json(&serde_json::json!([
+            {"tier": 2, "notional": 500.0},
+        ]));
+
+        let out1 = engine
+            .call_component_json(&artifact.bytes, "map_portfolio_split", &[split1], budget)
+            .expect("map_portfolio_split 1");
+        let out2 = engine
+            .call_component_json(&artifact.bytes, "map_portfolio_split", &[split2], budget)
+            .expect("map_portfolio_split 2");
+        let merged = engine
+            .call_component_json(
+                &artifact.bytes,
+                "merge_portfolio_state",
+                &[out1.value, out2.value],
+                budget,
+            )
+            .expect("merge_portfolio_state");
+
+        let j = merged.value.to_json();
+        assert_eq!(j["trade_count"], 3);
+        assert!((j["gross_notional"].as_f64().unwrap() - 3500.0).abs() < 1e-6);
+        // 1000*0.96 + 2000*0.85 + 500*0.96 = 960 + 1700 + 480 = 3140.0
+        assert!((j["risk_adj_notional"].as_f64().unwrap() - 3140.0).abs() < 1e-6);
     }
 }

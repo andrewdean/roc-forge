@@ -24,10 +24,38 @@ use crate::arrow_ipc::{
     arrow_ref_to_sv, batches_head_json, format_batches_table, read_batches_ipc, write_batches_ipc,
 };
 
-/// Opt-in Apache Arrow Flight & Flight SQL extension (`Flight.*`, 12 functions).
+/// Connection handle holding a Tonic gRPC channel plus an optional Bearer JWT token
+/// attached as `authorization: Bearer <token>` metadata on every Flight / Flight SQL RPC.
+#[derive(Clone)]
+struct FlightConnection {
+    channel: Channel,
+    bearer_token: Option<String>,
+}
+
+impl FlightConnection {
+    fn flight_client(&self) -> Result<FlightClient, String> {
+        let mut client = FlightClient::new(self.channel.clone());
+        if let Some(ref tok) = self.bearer_token {
+            client
+                .add_header("authorization", &format!("Bearer {tok}"))
+                .map_err(|e| format!("Flight invalid bearer metadata: {e}"))?;
+        }
+        Ok(client)
+    }
+
+    fn flight_sql_client(&self) -> FlightSqlServiceClient<Channel> {
+        let mut sql_client = FlightSqlServiceClient::new(self.channel.clone());
+        if let Some(ref tok) = self.bearer_token {
+            sql_client.set_header("authorization", format!("Bearer {tok}"));
+        }
+        sql_client
+    }
+}
+
+/// Opt-in Apache Arrow Flight & Flight SQL extension (`Flight.*`, 14 functions).
 #[derive(Clone, Default)]
 pub struct FlightExtension {
-    channels: Arc<Mutex<BTreeMap<u64, Channel>>>,
+    channels: Arc<Mutex<BTreeMap<u64, FlightConnection>>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -40,7 +68,7 @@ impl FlightExtension {
         }
     }
 
-    fn get_channel(&self, id: u64) -> Result<Channel, String> {
+    fn get_conn(&self, id: u64) -> Result<FlightConnection, String> {
         let map = self
             .channels
             .lock()
@@ -57,6 +85,14 @@ impl ScriptExtension for FlightExtension {
             (
                 "connect",
                 "Connect to an Arrow Flight / Flight SQL server URI and return handle ID",
+            ),
+            (
+                "connect_with_bearer",
+                "Connect to an Arrow Flight / Flight SQL server URI with a Bearer JWT credential (`uri, bearer_token`)",
+            ),
+            (
+                "set_bearer",
+                "Update or rotate the Bearer JWT credential on an open Flight handle (`handle, bearer_token`)",
             ),
             ("close", "Close an open Arrow Flight connection handle"),
             (
@@ -127,15 +163,72 @@ impl ScriptExtension for FlightExtension {
                     .await
                     .map_err(|e| format!("Flight.connect `{uri}`: {e}"))
             });
-            Ok(res_to_sv(res.and_then(|ch| {
+            Ok(res_to_sv(res.and_then(|channel| {
                 let id = ext.next_id.fetch_add(1, Ordering::Relaxed);
                 let mut map = ext
                     .channels
                     .lock()
                     .map_err(|_| "flight registry lock poisoned".to_owned())?;
-                map.insert(id, ch);
+                map.insert(
+                    id,
+                    FlightConnection {
+                        channel,
+                        bearer_token: None,
+                    },
+                );
                 Ok(ScriptValue::U64(id))
             })))
+        });
+
+        let ext = self.clone();
+        reg.register("Flight", "connect_with_bearer", move |_ctx, args| {
+            let uri = arg_str(args, 0);
+            let token = arg_str(args, 1).trim().to_owned();
+            let res = if token.is_empty() {
+                Err("Flight.connect_with_bearer: bearer token cannot be empty".to_owned())
+            } else {
+                crate::runtime().block_on(async {
+                    let ep = Endpoint::from_shared(uri.clone()).map_err(|e| {
+                        format!("Flight.connect_with_bearer invalid URI `{uri}`: {e}")
+                    })?;
+                    ep.connect()
+                        .await
+                        .map_err(|e| format!("Flight.connect_with_bearer `{uri}`: {e}"))
+                })
+            };
+            Ok(res_to_sv(res.and_then(|channel| {
+                let id = ext.next_id.fetch_add(1, Ordering::Relaxed);
+                let mut map = ext
+                    .channels
+                    .lock()
+                    .map_err(|_| "flight registry lock poisoned".to_owned())?;
+                map.insert(
+                    id,
+                    FlightConnection {
+                        channel,
+                        bearer_token: Some(token),
+                    },
+                );
+                Ok(ScriptValue::U64(id))
+            })))
+        });
+
+        let ext = self.clone();
+        reg.register("Flight", "set_bearer", move |_ctx, args| {
+            let id = arg_u64(args, 0);
+            let token = arg_str(args, 1).trim().to_owned();
+            let res = ext
+                .channels
+                .lock()
+                .map_err(|_| "flight registry lock poisoned".to_owned())
+                .and_then(|mut map| {
+                    let conn = map
+                        .get_mut(&id)
+                        .ok_or_else(|| format!("unknown Flight connection handle `{id}`"))?;
+                    conn.bearer_token = (!token.is_empty()).then_some(token);
+                    Ok(ScriptValue::Unit)
+                });
+            Ok(res_to_sv(res))
         });
 
         let ext = self.clone();
@@ -151,9 +244,9 @@ impl ScriptExtension for FlightExtension {
         reg.register("Flight", "list_flights", move |_ctx, args| {
             let id = arg_u64(args, 0);
             let criteria = arg_str(args, 1);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let mut client = FlightClient::new(ch);
+                    let mut client = conn.flight_client()?;
                     let stream = client
                         .list_flights(Bytes::from(criteria))
                         .await
@@ -193,9 +286,9 @@ impl ScriptExtension for FlightExtension {
         let ext = self.clone();
         reg.register("Flight", "list_actions", move |_ctx, args| {
             let id = arg_u64(args, 0);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let mut client = FlightClient::new(ch);
+                    let mut client = conn.flight_client()?;
                     let stream = client
                         .list_actions()
                         .await
@@ -224,9 +317,9 @@ impl ScriptExtension for FlightExtension {
             let id = arg_u64(args, 0);
             let action_type = arg_str(args, 1);
             let body = arg_str(args, 2);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let mut client = FlightClient::new(ch);
+                    let mut client = conn.flight_client()?;
                     let stream = client
                         .do_action(Action {
                             r#type: action_type,
@@ -254,9 +347,9 @@ impl ScriptExtension for FlightExtension {
             let id = arg_u64(args, 0);
             let path = arg_str(args, 1);
             let out_ipc = arg_str(args, 2);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let batches = flight_do_get_by_path(ch, &path).await?;
+                    let batches = flight_do_get_by_path(&conn, &path).await?;
                     write_flight_batches_ipc(&out_ipc, &batches)
                 })
             });
@@ -268,9 +361,9 @@ impl ScriptExtension for FlightExtension {
             let id = arg_u64(args, 0);
             let ticket_str = arg_str(args, 1);
             let out_ipc = arg_str(args, 2);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let mut client = FlightClient::new(ch);
+                    let mut client = conn.flight_client()?;
                     let stream = client
                         .do_get(Ticket::new(ticket_str))
                         .await
@@ -290,14 +383,14 @@ impl ScriptExtension for FlightExtension {
             let id = arg_u64(args, 0);
             let path = arg_str(args, 1);
             let in_ipc = arg_str(args, 2);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 let (schema, batches) = read_batches_ipc(&in_ipc)?;
                 let rows: u64 = batches
                     .iter()
                     .map(|b| u64::try_from(b.num_rows()).unwrap_or(0))
                     .sum();
                 crate::runtime().block_on(async move {
-                    let mut client = FlightClient::new(ch);
+                    let mut client = conn.flight_client()?;
                     let segments: Vec<String> = path
                         .split('/')
                         .filter(|s| !s.is_empty())
@@ -332,9 +425,9 @@ impl ScriptExtension for FlightExtension {
             let id = arg_u64(args, 0);
             let sql = arg_str(args, 1);
             let out_ipc = arg_str(args, 2);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let batches = flight_sql_query_batches(ch, sql).await?;
+                    let batches = flight_sql_query_batches(&conn, sql).await?;
                     write_flight_batches_ipc(&out_ipc, &batches)
                 })
             });
@@ -346,9 +439,9 @@ impl ScriptExtension for FlightExtension {
             let id = arg_u64(args, 0);
             let sql = arg_str(args, 1);
             let limit = arg_usize_or(args, 2, 100);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let batches = flight_sql_query_batches(ch, sql).await?;
+                    let batches = flight_sql_query_batches(&conn, sql).await?;
                     let rows = batches_head_json(&batches, limit)?;
                     Ok(ScriptValue::list(
                         rows.into_iter().map(json_map_to_sv).collect(),
@@ -363,9 +456,9 @@ impl ScriptExtension for FlightExtension {
             let id = arg_u64(args, 0);
             let sql = arg_str(args, 1);
             let limit = arg_usize_or(args, 2, 20);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let batches = flight_sql_query_batches(ch, sql).await?;
+                    let batches = flight_sql_query_batches(&conn, sql).await?;
                     format_batches_table(&batches, limit).map(ScriptValue::str)
                 })
             });
@@ -375,9 +468,9 @@ impl ScriptExtension for FlightExtension {
         let ext = self.clone();
         reg.register("Flight", "sql_tables", move |_ctx, args| {
             let id = arg_u64(args, 0);
-            let res = ext.get_channel(id).and_then(|ch| {
+            let res = ext.get_conn(id).and_then(|conn| {
                 crate::runtime().block_on(async move {
-                    let mut sql_client = FlightSqlServiceClient::new(ch);
+                    let mut sql_client = conn.flight_sql_client();
                     let info = sql_client
                         .get_tables(CommandGetTables::default())
                         .await
@@ -409,8 +502,11 @@ impl ScriptExtension for FlightExtension {
     }
 }
 
-async fn flight_do_get_by_path(ch: Channel, path: &str) -> Result<Vec<RecordBatch>, String> {
-    let mut client = FlightClient::new(ch);
+async fn flight_do_get_by_path(
+    conn: &FlightConnection,
+    path: &str,
+) -> Result<Vec<RecordBatch>, String> {
+    let mut client = conn.flight_client()?;
     let segments: Vec<String> = path
         .split('/')
         .filter(|s| !s.is_empty())
@@ -438,8 +534,11 @@ async fn flight_do_get_by_path(ch: Channel, path: &str) -> Result<Vec<RecordBatc
     Ok(all_batches)
 }
 
-async fn flight_sql_query_batches(ch: Channel, sql: String) -> Result<Vec<RecordBatch>, String> {
-    let mut sql_client = FlightSqlServiceClient::new(ch);
+async fn flight_sql_query_batches(
+    conn: &FlightConnection,
+    sql: String,
+) -> Result<Vec<RecordBatch>, String> {
+    let mut sql_client = conn.flight_sql_client();
     let info = sql_client
         .execute(sql, None)
         .await

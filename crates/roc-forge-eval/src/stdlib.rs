@@ -26,6 +26,19 @@ pub fn call_std_module(
         "Json" | "JsJson" => call_json(func, args),
         "Regex" => call_regex(func, args),
         "Try" | "Result" => call_result(eval, func, args),
+        "Flow" => crate::flow::call_flow(eval, func, args),
+        "Sql" => crate::sql_dsl::call_sql(func, args),
+        "Rel" => crate::sql_dsl::call_rel(func, args),
+        "Temporal" => crate::sql_dsl::call_temporal(func, args),
+        "Model" => crate::sql_dsl::call_model(func, args),
+        "DqSql" => crate::sql_dsl::call_dq_sql(func, args),
+        "Scd" => crate::patterns_dsl::call_scd(func, args),
+        "Kimball" => crate::patterns_dsl::call_kimball(func, args),
+        "Cdc" => crate::patterns_dsl::call_cdc(func, args),
+        "Incremental" => crate::patterns_dsl::call_incremental(func, args),
+        "Medallion" => crate::patterns_dsl::call_medallion(func, args),
+        "DataVault" => crate::patterns_dsl::call_data_vault(func, args),
+        "Semantic" => crate::patterns_dsl::call_semantic(func, args),
         "Bool" => call_bool(func, args),
         _ => Err(ScriptError::UndefinedSymbol {
             name: format!("{module}.{func}"),
@@ -959,6 +972,91 @@ fn call_result(eval: &mut Evaluator<'_>, func: &str, args: &[Val]) -> Result<Val
                 }
                 other => Ok(other.clone()),
             }
+        }
+        "map_err" => {
+            expect_arity("Result.map_err", args, 2)?;
+            match &args[0] {
+                Val::Tag { name, payload } if name.as_ref() == "Err" && payload.len() == 1 => {
+                    let mapped = eval.apply_value(&args[1], &[payload[0].clone()])?;
+                    Ok(Val::err(mapped))
+                }
+                other => Ok(other.clone()),
+            }
+        }
+        "or_else" | "recover" => {
+            expect_arity("Result.or_else", args, 2)?;
+            match &args[0] {
+                Val::Tag { name, payload } if name.as_ref() == "Err" && payload.len() == 1 => {
+                    eval.apply_value(&args[1], &[payload[0].clone()])
+                }
+                other => Ok(other.clone()),
+            }
+        }
+        "tap" => {
+            expect_arity("Result.tap", args, 2)?;
+            if let Val::Tag { name, payload } = &args[0]
+                && name.as_ref() == "Ok"
+                && payload.len() == 1
+            {
+                let _ = eval.apply_value(&args[1], &[payload[0].clone()])?;
+            }
+            Ok(args[0].clone())
+        }
+        "tap_err" => {
+            expect_arity("Result.tap_err", args, 2)?;
+            if let Val::Tag { name, payload } = &args[0]
+                && name.as_ref() == "Err"
+                && payload.len() == 1
+            {
+                let _ = eval.apply_value(&args[1], &[payload[0].clone()])?;
+            }
+            Ok(args[0].clone())
+        }
+        "ensure" => {
+            expect_arity("Result.ensure", args, 3)?;
+            match &args[0] {
+                Val::Tag { name, payload } if name.as_ref() == "Ok" && payload.len() == 1 => {
+                    let ok = eval
+                        .apply_value(&args[1], &[payload[0].clone()])?
+                        .as_bool("Result.ensure")?;
+                    if ok {
+                        Ok(args[0].clone())
+                    } else {
+                        Ok(Val::err(args[2].clone()))
+                    }
+                }
+                other => Ok(other.clone()),
+            }
+        }
+        "all" => {
+            expect_arity("Result.all", args, 1)?;
+            let items = args[0].as_list("Result.all")?;
+            let mut oks = Vec::with_capacity(items.len());
+            let mut errs = Vec::new();
+            for item in items {
+                match item {
+                    Val::Tag { name, payload } if name.as_ref() == "Ok" && payload.len() == 1 => {
+                        oks.push(payload[0].clone());
+                    }
+                    Val::Tag { name, payload } if name.as_ref() == "Err" && payload.len() == 1 => {
+                        errs.push(payload[0].clone());
+                    }
+                    other => oks.push(other.clone()),
+                }
+            }
+            if errs.is_empty() {
+                Ok(Val::ok(Val::list(oks)))
+            } else {
+                Ok(Val::err(Val::list(errs)))
+            }
+        }
+        "ok" => {
+            expect_arity("Result.ok", args, 1)?;
+            Ok(Val::ok(args[0].clone()))
+        }
+        "err" => {
+            expect_arity("Result.err", args, 1)?;
+            Ok(Val::err(args[0].clone()))
         }
         _ => Err(ScriptError::UndefinedSymbol {
             name: format!("Result.{func}"),

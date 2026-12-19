@@ -43,6 +43,8 @@ pub enum Val {
         type_name: Arc<str>,
         methods: Arc<BTreeMap<String, Val>>,
     },
+    /// First-class immutable Directed Acyclic Graph (DAG) workflow builder (`Flow.*`).
+    Flow(Arc<crate::flow::RocFlowGraph>),
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +159,7 @@ impl Val {
             Self::Closure(_) => "Fn",
             Self::ModuleNs { .. } | Self::HostModule(_) | Self::StdModule(_) => "Module",
             Self::TypeNs { .. } => "Type",
+            Self::Flow(_) => "Flow",
         }
     }
 
@@ -244,7 +247,8 @@ impl Val {
             | Self::ModuleNs { .. }
             | Self::HostModule(_)
             | Self::StdModule(_)
-            | Self::TypeNs { .. } => BASE,
+            | Self::TypeNs { .. }
+            | Self::Flow(_) => BASE,
             Self::Str(s) => BASE + s.len(),
             Self::Bytes(b) => BASE + b.len(),
             Self::List(xs) | Self::Tuple(xs) => BASE + xs.len() * BASE,
@@ -421,6 +425,7 @@ impl fmt::Display for Val {
                 write!(f, "<module {alias}>")
             }
             Self::TypeNs { type_name, .. } => write!(f, "<type {type_name}>"),
+            Self::Flow(f_graph) => write!(f, "<flow {} ({} nodes)>", f_graph.name, f_graph.nodes.len()),
         }
     }
 }

@@ -7,16 +7,95 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ScriptError;
+use crate::observe::{FlowObserver, PROBE_NONE, W3cTraceContext};
 use crate::value::ScriptValue;
 
 /// Invocation context passed to host capability functions (mirrors WIT `eval-context`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ScriptContext {
     pub tenant_id: String,
     pub principal_id: String,
     pub trace_id: String,
     pub now_unix_ms: u64,
     pub argv: Vec<String>,
+    /// Optional structured W3C Trace Context propagated across threads, Flight gRPC, and USDT probes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_ctx: Option<Box<W3cTraceContext>>,
+    /// Optional zero-cost observability sink (`OTel` + USDT/eBPF + Live Flight Recorder).
+    #[serde(skip)]
+    pub observer: Option<Arc<dyn FlowObserver>>,
+}
+
+impl fmt::Debug for ScriptContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptContext")
+            .field("tenant_id", &self.tenant_id)
+            .field("principal_id", &self.principal_id)
+            .field("trace_id", &self.trace_id)
+            .field("now_unix_ms", &self.now_unix_ms)
+            .field("argv", &self.argv)
+            .field("trace_ctx", &self.trace_ctx)
+            .field("has_observer", &self.observer.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for ScriptContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.tenant_id == other.tenant_id
+            && self.principal_id == other.principal_id
+            && self.trace_id == other.trace_id
+            && self.now_unix_ms == other.now_unix_ms
+            && self.argv == other.argv
+            && self.trace_ctx == other.trace_ctx
+    }
+}
+
+impl Eq for ScriptContext {}
+
+impl ScriptContext {
+    /// Attaches an observability sink (`OTel` + USDT/eBPF + `FlightRecorder`) to this script context.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn FlowObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Attaches a W3C Trace Context and synchronizes `trace_id` with its 32-char hex representation.
+    #[must_use]
+    pub fn with_trace_ctx(mut self, trace_ctx: W3cTraceContext) -> Self {
+        self.trace_id = trace_ctx.trace_id_hex();
+        self.trace_ctx = Some(Box::new(trace_ctx));
+        self
+    }
+
+    /// Returns the active probe bitmask (`0` when no observer is attached — `< 1 ns` fast path).
+    #[inline]
+    #[must_use]
+    pub fn active_probe_mask(&self) -> u64 {
+        self.observer.as_ref().map_or(PROBE_NONE, |o| o.active_mask())
+    }
+
+    /// Resolves the effective W3C Trace Context (explicit `trace_ctx`, parsed `trace_id`, or fresh root).
+    #[must_use]
+    pub fn effective_trace_ctx(&self) -> W3cTraceContext {
+        if let Some(ctx) = &self.trace_ctx {
+            return **ctx;
+        }
+        if let Some(ctx) = W3cTraceContext::from_trace_id_or_parent(&self.trace_id) {
+            return ctx;
+        }
+        W3cTraceContext::new_root(true)
+    }
+
+    /// Clones this context with a child W3C span for scoped parallel threads / branches.
+    #[must_use]
+    pub fn with_child_span(&self, child: W3cTraceContext) -> Self {
+        let mut next = self.clone();
+        next.trace_id = child.trace_id_hex();
+        next.trace_ctx = Some(Box::new(child));
+        next
+    }
 }
 
 /// Host function signature invoked by either `roc-forge-eval` or `roc-forge-wasm` host bindings.

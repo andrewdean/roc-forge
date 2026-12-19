@@ -1,7 +1,8 @@
-package roc-forge:script@0.2.0;
+package roc-forge:script@0.3.0;
 
 /// Canonical WIT value and error types shared across `roc-forge-script`, `roc-forge-eval`,
-/// `roc-forge-wasm` (Component Model & direct linear-memory ABI), and downstream host applications.
+/// `roc-forge-wasm` (Component Model & direct linear-memory ABI), `roc-forge-datafusion`,
+/// and downstream host applications.
 interface types {
     /// JSON-serialized canonical `ScriptValue` payload for nested records, lists, and tag unions.
     type value-json = string;
@@ -31,8 +32,21 @@ interface types {
     }
 }
 
+/// Vectorized Arrow IPC / columnar binary ABI shared by DataFusion UDFs and Stored Procedures.
+interface arrow-abi {
+    /// Serialized Arrow IPC stream (single schema + one or more RecordBatches).
+    type arrow-batch-ipc = list<u8>;
+    /// Canonical deterministic serialized accumulator state for Monoidal UDAFs & Path-A reduces.
+    type state-bytes = list<u8>;
+
+    record udf-error {
+        code: string,
+        message: string,
+    }
+}
+
 /// Capability-scoped host interface. Only linked for `hosted-script` worlds;
-/// `pure-script` and `data-udf` worlds have ZERO host imports.
+/// `pure-script`, `data-udf`, and `data-udf-v2` worlds have ZERO host imports.
 interface host {
     use types.{script-context, script-error, value-json};
 
@@ -42,6 +56,83 @@ interface host {
         function-name: string,
         args-json: value-json,
     ) -> result<value-json, script-error>;
+}
+
+/// Opaque, unforgeable capability handles injected into `hosted-procedure` components.
+/// Every handle enforces Cedar authorization, manifest scope intersection, and per-call
+/// OBO/policy-epoch revocation checks before executing any host operation.
+interface proc-caps {
+    use arrow-abi.{arrow-batch-ipc, state-bytes};
+    use types.{script-error, value-json};
+
+    enum parallel-mode {
+        /// Coordinator picks LocalRayon vs. DistributedFlight based on split bytes & cluster state.
+        auto,
+        /// Force in-process Rayon/DataFusion partition execution.
+        local-only,
+        /// Force distributed Arrow Flight worker pods.
+        flight-cluster,
+    }
+
+    record work-split {
+        split-id: string,
+        table-name: string,
+        partition-hint: string,
+        estimated-bytes: u64,
+    }
+
+    record dq-verdict {
+        receipt-id: string,
+        passed: bool,
+        critical-violations: u64,
+        summary-json: value-json,
+    }
+
+    /// Governed read-only SQL/Flight capability handle (Cedar RLS + CLS baked in).
+    resource sql-read-cap {
+        query-arrow: func(sql: string, params-json: value-json, max-rows: u32) -> result<arrow-batch-ipc, script-error>;
+        plan-splits: func(table-name: string, filter-sql: option<string>, max-splits: u32) -> result<list<work-split>, script-error>;
+    }
+
+    /// Write-Audit-Publish Delta/Iceberg staging handle (never mutates production main directly).
+    resource wap-stage-cap {
+        write-batch: func(stage-id: string, table-name: string, batch: arrow-batch-ipc) -> result<u64, script-error>;
+        commit-with-dq-receipt: func(stage-id: string, dq-receipt-id: string) -> result<string, script-error>;
+        abort-stage: func(stage-id: string) -> result<_, script-error>;
+    }
+
+    /// Data Quality suite evaluation handle producing signed verdict receipts.
+    resource dq-cap {
+        evaluate-stage: func(suite-id: string, stage-id: string) -> result<dq-verdict, script-error>;
+    }
+
+    /// Transactional outbox publication handle scoped to allowed topic prefixes.
+    resource outbox-cap {
+        publish: func(topic: string, payload-json: value-json, idempotency-key: string) -> result<string, script-error>;
+    }
+
+    /// Governed workflow dispatch handle scoped to allowed workflow definitions.
+    resource workflow-cap {
+        start-workflow: func(definition-id: string, input-json: value-json) -> result<string, script-error>;
+    }
+
+    /// Parallel execution handle dispatching pure Roc map/reduce/shuffle stages.
+    resource parallel-cap {
+        map-reduce-splits: func(
+            splits: list<work-split>,
+            map-fn: string,
+            merge-fn: string,
+            init-state: state-bytes,
+            mode: parallel-mode,
+        ) -> result<state-bytes, script-error>;
+
+        hash-shuffle-reduce: func(
+            splits: list<work-split>,
+            extract-fn: string,
+            reduce-partition-fn: string,
+            num-partitions: u32,
+        ) -> result<arrow-batch-ipc, script-error>;
+    }
 }
 
 /// Pure sandboxed Roc script world (zero host imports, zero ambient I/O).
@@ -59,10 +150,33 @@ world hosted-script {
     export call-json: func(function-name: string, args-json: value-json) -> result<value-json, script-error>;
 }
 
-/// Vectorized DataFusion / Arrow scalar & batch UDF world (zero host imports).
+/// Legacy single-column DataFusion / Arrow scalar & batch UDF world (zero host imports).
 world data-udf {
     export eval-f64: func(x: f64) -> f64;
     export eval-i64: func(x: i64) -> i64;
     export eval-batch-f64: func(values: list<f64>) -> list<f64>;
     export eval-batch-i64: func(values: list<i64>) -> list<i64>;
+}
+
+/// Vectorized DataFusion Scalar, Monoidal Aggregate, Window, and Table UDF world (zero host imports).
+world data-udf-v2 {
+    use arrow-abi.{arrow-batch-ipc, state-bytes, udf-error};
+
+    export eval-scalar-batch: func(fn-name: string, input: arrow-batch-ipc) -> result<arrow-batch-ipc, udf-error>;
+    export udaf-init: func(fn-name: string) -> result<state-bytes, udf-error>;
+    export udaf-update-batch: func(fn-name: string, state: state-bytes, input: arrow-batch-ipc) -> result<state-bytes, udf-error>;
+    export udaf-merge: func(fn-name: string, left: state-bytes, right: state-bytes) -> result<state-bytes, udf-error>;
+    export udaf-evaluate: func(fn-name: string, state: state-bytes) -> result<arrow-batch-ipc, udf-error>;
+    export eval-window-partition: func(fn-name: string, partition: arrow-batch-ipc) -> result<arrow-batch-ipc, udf-error>;
+}
+
+/// Capability-secured server-side Roc Stored Procedure world.
+world hosted-procedure {
+    import proc-caps;
+    use types.{script-error, value-json};
+
+    export execute-procedure: func(
+        entry-fn: string,
+        params-json: value-json,
+    ) -> result<value-json, script-error>;
 }

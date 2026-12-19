@@ -1,0 +1,27 @@
+[package]
+name = "roc-forge-datafusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Apache Arrow 60 & DataFusion 56 UDF (Scalar, Monoidal UDAF, Window UDWF, Table UDTF) runtime for Roc 0.1.0 scripts"
+
+[dependencies]
+arrow-array = "60"
+arrow-buffer = "60"
+arrow-schema = "60"
+datafusion = { version = "56", default-features = false, features = ["sql", "nested_expressions", "unicode_expressions"] }
+roc-forge-eval = { path = "../roc-forge-eval" }
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-script = { path = "../roc-forge-script" }
+roc-forge-sql = { path = "../roc-forge-sql" }
+roc-forge-wasm = { path = "../roc-forge-wasm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

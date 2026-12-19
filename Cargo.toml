@@ -9,6 +9,8 @@ members = [
     "crates/roc-forge-script",
     "crates/roc-forge-eval",
     "crates/roc-forge-wasm",
+    "crates/roc-forge-sql",
+    "crates/roc-forge-datafusion",
     "crates/roc-cli-std",
     "crates/roc-forge-cli",
 ]

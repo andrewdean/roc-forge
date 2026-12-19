@@ -679,23 +679,28 @@ impl Parser {
         let mut lhs = self.parse_unary()?;
 
         loop {
-            let (op_or_pipe, prec, has_leading_nl) = match self.peek_kind() {
+            let (op_kind, prec, has_leading_nl) = match self.peek_kind() {
                 TokenKind::Newline => {
-                    // Allow line-continuing binary operators (`and`, `or`, `==`, `!=`, `+`, `|>`, `->`, etc.).
+                    // Allow line-continuing binary operators (`and`, `or`, `==`, `!=`, `+`, `|>`, `|?>`, `->`, etc.).
                     // Exclude `-` to avoid ambiguity with unary negation starting a new statement.
                     let next = self.peek_non_nl(0);
                     if matches!(next.kind, TokenKind::PipeGt | TokenKind::Arrow) {
-                        (None, 5, true)
+                        (InfixKind::Pipe, 5, true)
+                    } else if matches!(next.kind, TokenKind::PipeTryGt) {
+                        (InfixKind::PipeTry, 5, true)
                     } else {
                         match binary_op(&next.kind) {
-                            Some((op, prec)) if op != BinaryOp::Sub => (Some(op), prec, true),
+                            Some((op, prec)) if op != BinaryOp::Sub => {
+                                (InfixKind::Binary(op), prec, true)
+                            }
                             _ => break,
                         }
                     }
                 }
-                TokenKind::PipeGt | TokenKind::Arrow => (None, 5, false),
+                TokenKind::PipeGt | TokenKind::Arrow => (InfixKind::Pipe, 5, false),
+                TokenKind::PipeTryGt => (InfixKind::PipeTry, 5, false),
                 kind => match binary_op(kind) {
-                    Some((op, prec)) => (Some(op), prec, false),
+                    Some((op, prec)) => (InfixKind::Binary(op), prec, false),
                     None => break,
                 },
             };
@@ -710,8 +715,8 @@ impl Parser {
             self.skip_newlines();
             let rhs = self.parse_binary(prec + 1)?;
             let span = lhs.span.merge(rhs.span);
-            lhs = match op_or_pipe {
-                Some(op) => Spanned::new(
+            lhs = match op_kind {
+                InfixKind::Binary(op) => Spanned::new(
                     Expr::Binary {
                         op,
                         lhs: Box::new(lhs),
@@ -719,7 +724,8 @@ impl Parser {
                     },
                     span,
                 ),
-                None => desugar_pipe(lhs, rhs, span),
+                InfixKind::Pipe => desugar_pipe(lhs, rhs, span),
+                InfixKind::PipeTry => desugar_pipe_try(lhs, rhs, span),
             };
         }
 
@@ -1648,6 +1654,13 @@ fn expr_as_upper_path(expr: &Spanned<Expr>) -> Option<Vec<String>> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InfixKind {
+    Binary(BinaryOp),
+    Pipe,
+    PipeTry,
+}
+
 fn desugar_pipe(lhs: Spanned<Expr>, rhs: Spanned<Expr>, span: Span) -> Spanned<Expr> {
     match rhs.node {
         Expr::Try(inner) => Spanned::new(
@@ -1666,6 +1679,46 @@ fn desugar_pipe(lhs: Spanned<Expr>, rhs: Spanned<Expr>, span: Span) -> Spanned<E
             span,
         ),
     }
+}
+
+/// Desugars railway bind sugar `lhs |?> rhs` into `Result.and_then(lhs, ...)`:
+/// - `x |?> f`        -> `Result.and_then(x, f)`
+/// - `x |?> f(a, b)`  -> `Result.and_then(x, |__rop_v| f(__rop_v, a, b))`
+fn desugar_pipe_try(lhs: Spanned<Expr>, rhs: Spanned<Expr>, span: Span) -> Spanned<Expr> {
+    let rhs_span = rhs.span;
+    let continuation = match rhs.node {
+        Expr::Try(inner) => {
+            return Spanned::new(
+                Expr::Try(Box::new(desugar_pipe_try(lhs, *inner, span))),
+                span,
+            );
+        }
+        Expr::Call { callee, mut args } => {
+            let param_name = "__rop_v".to_owned();
+            args.insert(0, Spanned::new(Expr::Ident(param_name.clone()), rhs_span));
+            Spanned::new(
+                Expr::Lambda {
+                    params: vec![Spanned::new(Pattern::Ident(param_name), rhs_span)],
+                    body: Box::new(Spanned::new(Expr::Call { callee, args }, rhs_span)),
+                },
+                rhs_span,
+            )
+        }
+        _ => rhs,
+    };
+    Spanned::new(
+        Expr::Call {
+            callee: Box::new(Spanned::new(
+                Expr::Qualified {
+                    path: vec!["Result".to_owned()],
+                    member: "and_then".to_owned(),
+                },
+                span,
+            )),
+            args: vec![lhs, continuation],
+        },
+        span,
+    )
 }
 
 const fn binary_op(kind: &TokenKind) -> Option<(BinaryOp, u8)> {

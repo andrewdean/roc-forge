@@ -5,8 +5,11 @@
 
 pub mod env;
 pub mod eval;
+pub mod flow;
 pub mod pattern;
+pub mod patterns_dsl;
 pub mod repl;
+pub mod sql_dsl;
 pub mod stdlib;
 
 pub use eval::{

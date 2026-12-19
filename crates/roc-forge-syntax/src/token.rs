@@ -100,6 +100,7 @@ pub enum TokenKind {
     DotDot,     // ..
     Pipe,       // |
     PipeGt,     // |>
+    PipeTryGt,  // |?>
     Arrow,      // ->
     FatArrow,   // =>
     Eq,         // =

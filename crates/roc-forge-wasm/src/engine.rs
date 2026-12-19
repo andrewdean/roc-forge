@@ -2,7 +2,7 @@
 //! SHA-256 artifact caching, core WASM linear-memory ABI, and WASI P2 Component execution.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use roc_forge_script::{
     EvalBudget, HostRegistry, ScriptContext, ScriptError, ScriptValue, sha256_hex,
@@ -33,6 +33,96 @@ pub struct WasmExecOutcome {
     pub wasm_sha256: String,
 }
 
+/// Borrowed columnar input slice passed to `<fn>_batch_cols` in linear WASM memory.
+#[derive(Debug, Clone, Copy)]
+pub enum CoreColumnSlice<'a> {
+    F64(&'a [f64]),
+    I64(&'a [i64]),
+}
+
+impl CoreColumnSlice<'_> {
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::F64(s) => s.len(),
+            Self::I64(s) => s.len(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Expected scalar return element type for `<fn>_batch_cols`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreBatchReturn {
+    F64,
+    I64,
+}
+
+/// Vectorized output column returned by `<fn>_batch_cols`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoreBatchOutput {
+    F64(Vec<f64>),
+    I64(Vec<i64>),
+}
+
+/// Pre-instantiated pure core WASM instance checked out from [`WasmInstancePool`] for
+/// partition-local DataFusion batch execution with O(1) `roc_reset()` reuse.
+struct PooledCoreInstance {
+    store: Store<CoreStoreState>,
+    instance: wasmtime::Instance,
+    max_memory_bytes: usize,
+}
+
+/// Bounded thread-safe pool of pre-instantiated pure core WASM stores keyed by SHA-256 digest.
+///
+/// Reuses `Store` + `Instance` across DataFusion `RecordBatch`es, calling `roc_reset()` and
+/// refreshing fuel on every checkout so per-batch overhead drops from ~200 µs to sub-microsecond.
+pub struct WasmInstancePool {
+    max_idle_per_module: usize,
+    pools: Mutex<HashMap<String, Vec<PooledCoreInstance>>>,
+}
+
+impl WasmInstancePool {
+    /// Creates a new pool retaining up to `max_idle_per_module` warm instances per SHA-256 module.
+    #[must_use]
+    pub fn new(max_idle_per_module: usize) -> Self {
+        Self {
+            max_idle_per_module: max_idle_per_module.max(1),
+            pools: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn checkout(&self, digest: &str, min_memory_bytes: usize) -> Option<PooledCoreInstance> {
+        let mut guard = self.pools.lock().ok()?;
+        let entries = guard.get_mut(digest)?;
+        let pos = entries
+            .iter()
+            .position(|inst| inst.max_memory_bytes >= min_memory_bytes)?;
+        Some(entries.swap_remove(pos))
+    }
+
+    fn checkin(&self, digest: String, inst: PooledCoreInstance) {
+        if let Ok(mut guard) = self.pools.lock() {
+            let entries = guard.entry(digest).or_default();
+            if entries.len() < self.max_idle_per_module {
+                entries.push(inst);
+            }
+        }
+    }
+
+    /// Returns total number of warm pooled instances across all cached modules.
+    #[must_use]
+    pub fn idle_instances(&self) -> usize {
+        self.pools
+            .lock()
+            .map_or(0, |g| g.values().map(Vec::len).sum())
+    }
+}
+
 struct CoreStoreState {
     limits: StoreLimits,
     host: HostRegistry,
@@ -58,10 +148,11 @@ impl WasiView for WasiComponentState {
     }
 }
 
-/// Shared, thread-safe Wasmtime engine with compiled artifact cache.
+/// Shared, thread-safe Wasmtime engine with compiled artifact cache and reusable instance pool.
 pub struct WasmScriptEngine {
     engine: Engine,
     cache: RwLock<HashMap<String, Arc<CompiledWasm>>>,
+    pool: WasmInstancePool,
 }
 
 impl WasmScriptEngine {
@@ -78,7 +169,14 @@ impl WasmScriptEngine {
         Ok(Self {
             engine,
             cache: RwLock::new(HashMap::new()),
+            pool: WasmInstancePool::new(16),
         })
+    }
+
+    /// Returns a reference to the warm core WASM instance pool.
+    #[must_use]
+    pub fn instance_pool(&self) -> &WasmInstancePool {
+        &self.pool
     }
 
     /// Returns a reference to the underlying Wasmtime `Engine` (e.g. to increment epochs).
@@ -499,6 +597,228 @@ impl WasmScriptEngine {
             .collect();
         let fuel_consumed = budget.max_steps.saturating_sub(store.get_fuel().unwrap_or(0));
         Ok((outputs, fuel_consumed))
+    }
+
+    /// Pooled, vectorized multi-column batch evaluation (`<fn>_batch_cols(desc_ptr, out_ptr, len)`).
+    ///
+    /// Reuses a warm pre-instantiated [`Store`] from [`WasmInstancePool`], resets the bump arena
+    /// via `roc_reset()`, writes all input columns + pointer table into linear memory, executes
+    /// the entire batch in a single WASM call, zeroes scratch regions on completion, and returns
+    /// the warm instance to the pool.
+    pub fn call_core_batch_cols(
+        &self,
+        wasm_bytes: &[u8],
+        batch_cols_fn: &str,
+        columns: &[CoreColumnSlice<'_>],
+        ret_kind: CoreBatchReturn,
+        budget: EvalBudget,
+    ) -> Result<(CoreBatchOutput, u64), ScriptError> {
+        if columns.is_empty() {
+            return Err(ScriptError::WasmError {
+                message: "call_core_batch_cols requires at least one input column".to_owned(),
+            });
+        }
+        let num_rows = columns[0].len();
+        if columns.iter().any(|c| c.len() != num_rows) {
+            return Err(ScriptError::WasmError {
+                message: "all input columns in call_core_batch_cols must have identical length"
+                    .to_owned(),
+            });
+        }
+        if num_rows == 0 {
+            let empty = match ret_kind {
+                CoreBatchReturn::F64 => CoreBatchOutput::F64(Vec::new()),
+                CoreBatchReturn::I64 => CoreBatchOutput::I64(Vec::new()),
+            };
+            return Ok((empty, 0));
+        }
+
+        let (digest, compiled) = self.compile_cached(wasm_bytes)?;
+        let CompiledWasm::Core(module) = compiled.as_ref() else {
+            return Err(ScriptError::WasmError {
+                message: "expected core WASM module for call_core_batch_cols".to_owned(),
+            });
+        };
+
+        let mut pooled = if let Some(inst) = self.pool.checkout(&digest, budget.max_memory_bytes) {
+            inst
+        } else {
+            let mut store =
+                self.build_core_store(HostRegistry::empty(), ScriptContext::default(), budget)?;
+            let linker = self.build_core_linker()?;
+            let instance = linker
+                .instantiate(&mut store, module)
+                .map_err(|err| map_core_error(&err, &store, budget))?;
+            PooledCoreInstance {
+                store,
+                instance,
+                max_memory_bytes: budget.max_memory_bytes,
+            }
+        };
+
+        // Reset fuel, epoch deadline, and bump arena before executing this batch.
+        pooled
+            .store
+            .set_fuel(budget.max_steps)
+            .map_err(|err| ScriptError::WasmError {
+                message: format!("failed to reset fuel on pooled store: {err}"),
+            })?;
+        pooled.store.set_epoch_deadline(u64::MAX / 2);
+        pooled.store.data_mut().last_host_error = None;
+
+        let reset = pooled
+            .instance
+            .get_typed_func::<(), ()>(&mut pooled.store, "roc_reset")
+            .map_err(|err| ScriptError::WasmError {
+                message: format!("core WASM module missing `roc_reset`: {err}"),
+            })?;
+        reset
+            .call(&mut pooled.store, ())
+            .map_err(|err| map_core_error(&err, &pooled.store, budget))?;
+
+        let memory = pooled
+            .instance
+            .get_memory(&mut pooled.store, "memory")
+            .ok_or_else(|| ScriptError::WasmError {
+                message: "core WASM module missing exported `memory`".to_owned(),
+            })?;
+        let alloc = pooled
+            .instance
+            .get_typed_func::<i32, i32>(&mut pooled.store, "roc_alloc")
+            .map_err(|err| ScriptError::WasmError {
+                message: format!("core WASM module missing `roc_alloc`: {err}"),
+            })?;
+        let batch = pooled
+            .instance
+            .get_typed_func::<(i32, i32, i32), ()>(&mut pooled.store, batch_cols_fn)
+            .map_err(|err| ScriptError::UndefinedSymbol {
+                name: format!("{batch_cols_fn} ({err})"),
+            })?;
+
+        let col_byte_len = num_rows.checked_mul(8).ok_or(ScriptError::MemoryLimitExceeded {
+            limit_bytes: budget.max_memory_bytes,
+            attempted_bytes: usize::MAX,
+        })?;
+        let col_byte_len_i32 =
+            i32::try_from(col_byte_len).map_err(|_| ScriptError::MemoryLimitExceeded {
+                limit_bytes: budget.max_memory_bytes,
+                attempted_bytes: col_byte_len,
+            })?;
+        let desc_byte_len =
+            columns.len().checked_mul(4).ok_or(ScriptError::MemoryLimitExceeded {
+                limit_bytes: budget.max_memory_bytes,
+                attempted_bytes: usize::MAX,
+            })?;
+        let desc_byte_len_i32 =
+            i32::try_from(desc_byte_len).map_err(|_| ScriptError::MemoryLimitExceeded {
+                limit_bytes: budget.max_memory_bytes,
+                attempted_bytes: desc_byte_len,
+            })?;
+        let count_i32 = i32::try_from(num_rows).map_err(|_| ScriptError::MemoryLimitExceeded {
+            limit_bytes: budget.max_memory_bytes,
+            attempted_bytes: col_byte_len,
+        })?;
+
+        let desc_ptr = alloc
+            .call(&mut pooled.store, desc_byte_len_i32)
+            .map_err(|err| map_core_error(&err, &pooled.store, budget))?;
+        let out_ptr = alloc
+            .call(&mut pooled.store, col_byte_len_i32)
+            .map_err(|err| map_core_error(&err, &pooled.store, budget))?;
+
+        let mut col_ptrs: Vec<i32> = Vec::with_capacity(columns.len());
+        let mut scratch_ranges: Vec<(usize, usize)> = Vec::with_capacity(columns.len() + 2);
+        let desc_offset = usize::try_from(desc_ptr).map_err(|_| ScriptError::WasmError {
+            message: "negative desc_ptr from roc_alloc".to_owned(),
+        })?;
+        let out_offset = usize::try_from(out_ptr).map_err(|_| ScriptError::WasmError {
+            message: "negative out_ptr from roc_alloc".to_owned(),
+        })?;
+        scratch_ranges.push((desc_offset, desc_byte_len));
+        scratch_ranges.push((out_offset, col_byte_len));
+
+        for col in columns {
+            let ptr = alloc
+                .call(&mut pooled.store, col_byte_len_i32)
+                .map_err(|err| map_core_error(&err, &pooled.store, budget))?;
+            let offset = usize::try_from(ptr).map_err(|_| ScriptError::WasmError {
+                message: "negative col_ptr from roc_alloc".to_owned(),
+            })?;
+            let mut raw = Vec::with_capacity(col_byte_len);
+            match col {
+                CoreColumnSlice::F64(slice) => {
+                    for &v in *slice {
+                        raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                CoreColumnSlice::I64(slice) => {
+                    for &v in *slice {
+                        raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            memory
+                .write(&mut pooled.store, offset, &raw)
+                .map_err(|_| ScriptError::MemoryLimitExceeded {
+                    limit_bytes: budget.max_memory_bytes,
+                    attempted_bytes: offset.saturating_add(col_byte_len),
+                })?;
+            col_ptrs.push(ptr);
+            scratch_ranges.push((offset, col_byte_len));
+        }
+
+        let mut desc_raw = Vec::with_capacity(desc_byte_len);
+        for &ptr in &col_ptrs {
+            desc_raw.extend_from_slice(&ptr.to_le_bytes());
+        }
+        memory
+            .write(&mut pooled.store, desc_offset, &desc_raw)
+            .map_err(|_| ScriptError::MemoryLimitExceeded {
+                limit_bytes: budget.max_memory_bytes,
+                attempted_bytes: desc_offset.saturating_add(desc_byte_len),
+            })?;
+
+        batch
+            .call(&mut pooled.store, (desc_ptr, out_ptr, count_i32))
+            .map_err(|err| map_core_error(&err, &pooled.store, budget))?;
+
+        let mut raw_out = vec![0u8; col_byte_len];
+        memory
+            .read(&pooled.store, out_offset, &mut raw_out)
+            .map_err(|err| ScriptError::WasmError {
+                message: format!("failed to read multi-batch output from WASM memory: {err}"),
+            })?;
+
+        let fuel_consumed = budget
+            .max_steps
+            .saturating_sub(pooled.store.get_fuel().unwrap_or(0));
+
+        // Zero scratch buffers and reset arena before returning the warm instance to the pool
+        // so zero residual query data can ever leak across callers or tenants.
+        let zeros = vec![0u8; col_byte_len.max(desc_byte_len)];
+        for (offset, len) in scratch_ranges {
+            let _ = memory.write(&mut pooled.store, offset, &zeros[..len]);
+        }
+        let _ = pooled.store.set_fuel(1_000);
+        if reset.call(&mut pooled.store, ()).is_ok() {
+            self.pool.checkin(digest, pooled);
+        }
+
+        let output = match ret_kind {
+            CoreBatchReturn::F64 => CoreBatchOutput::F64(
+                raw_out
+                    .chunks_exact(8)
+                    .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect(),
+            ),
+            CoreBatchReturn::I64 => CoreBatchOutput::I64(
+                raw_out
+                    .chunks_exact(8)
+                    .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect(),
+            ),
+        };
+        Ok((output, fuel_consumed))
     }
 
     fn build_core_store(

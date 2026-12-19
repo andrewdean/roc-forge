@@ -9,8 +9,9 @@ use crate::error::ScriptError;
 
 /// Pure standard library modules that never perform ambient I/O and are always permitted.
 pub const BUILTIN_PURE_MODULES: &[&str] = &[
-    "Bool", "Dict", "F64", "I64", "Intl", "Json", "List", "Math", "Num", "Regex", "Result", "Set",
-    "Str", "Try", "U64", "U8",
+    "Bool", "Cdc", "DataVault", "Dict", "DqSql", "F64", "Flow", "I64", "Incremental", "Intl",
+    "Json", "Kimball", "List", "Math", "Medallion", "Model", "Num", "Regex", "Rel", "Result",
+    "Scd", "Semantic", "Set", "Sql", "Str", "Temporal", "Try", "U64", "U8",
 ];
 
 /// Governance classification tier for a Roc script.
@@ -23,6 +24,8 @@ pub enum ScriptTier {
     PortalHosted,
     /// Vectorized Arrow/DataFusion UDF (data quality rules, semantic expressions).
     DataUdf,
+    /// Capability-secured server-side Roc Stored Procedure (multi-step SQL/WAP/DQ/Parallel).
+    StoredProcedure,
     /// Local developer / operational CLI script (`roc-forge run` + `roc-cli-std`).
     CliOps,
 }

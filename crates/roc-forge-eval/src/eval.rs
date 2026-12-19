@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use roc_forge_hir::{HirModule, HirTypeModule, Int64Mode, ProjectConfig, ResolvedImport};
 use roc_forge_script::{
-    Authorized, BUILTIN_PURE_MODULES, CapabilityProfile, EvalBudget, HostRegistry, ScriptContext,
-    ScriptError, ScriptPipeline, ScriptValue,
+    Authorized, BUILTIN_PURE_MODULES, CapabilityProfile, EvalBudget, HostRegistry, PROBE_EVAL_FN,
+    PROBE_EVAL_PAR, PROBE_EVAL_ROP, ProbeEvent, ProbePhase, ProbeTrack, ScriptContext, ScriptError,
+    ScriptPipeline, ScriptValue,
 };
 use roc_forge_syntax::ast::{BinaryOp, Block, Expr, Stmt, StringPart, UnaryOp};
 use roc_forge_syntax::span::{Span, Spanned};
@@ -17,7 +18,7 @@ use crate::stdlib::{call_std_module, call_value_method};
 
 /// Trait allowing multi-module Roc script imports to resolve sibling `.roc` files and
 /// embedded pure-Roc platform shims (such as Roc `basic-cli`).
-pub trait ModuleLoader {
+pub trait ModuleLoader: Sync {
     /// Loads source text for a local module import path (e.g. `"Domain/Utils"`).
     fn load_source(&self, import_path: &str) -> Result<String, ScriptError>;
 
@@ -430,8 +431,51 @@ impl<'a> Evaluator<'a> {
                         call_env.define(k, v);
                     }
                 }
+                let trace_fn = if let Some(obs) = &self.ctx.observer
+                    && (obs.active_mask() & PROBE_EVAL_FN) != 0
+                    && let Some(fn_name) = c.name.as_deref()
+                    && obs.should_trace_fn(fn_name)
+                {
+                    let fn_span = self.ctx.effective_trace_ctx().child();
+                    obs.emit(ProbeEvent::new(
+                        "roc_eval",
+                        "fn",
+                        ProbePhase::Start,
+                        fn_span,
+                        fn_name,
+                    ));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let started = std::time::Instant::now();
+                    #[cfg(target_arch = "wasm32")]
+                    let started = ();
+                    Some((fn_name.to_owned(), fn_span, self.steps, started))
+                } else {
+                    None
+                };
                 let result = self.eval_expr_top(&c.body, &mut call_env);
                 self.call_depth -= 1;
+                if let Some((fn_name, fn_span, steps_before, started)) = trace_fn
+                    && let Some(obs) = &self.ctx.observer
+                {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let dur_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    #[cfg(target_arch = "wasm32")]
+                    let dur_ns = {
+                        let _ = started;
+                        0u64
+                    };
+                    let track = match &result {
+                        Ok(Val::Tag { name, .. }) if name.as_ref() == "Err" => ProbeTrack::Err,
+                        Ok(_) => ProbeTrack::Ok,
+                        Err(_) => ProbeTrack::Err,
+                    };
+                    obs.emit(
+                        ProbeEvent::new("roc_eval", "fn", ProbePhase::End, fn_span, fn_name)
+                            .with_track(track)
+                            .with_duration_ns(dur_ns)
+                            .with_fuel(self.steps.saturating_sub(steps_before)),
+                    );
+                }
                 result
             }
             Val::Tag { name, payload } if payload.is_empty() => {
@@ -636,7 +680,23 @@ impl<'a> Evaluator<'a> {
                     Val::Tag { name, payload } if name.as_ref() == "Ok" && payload.len() == 1 => {
                         Ok(payload[0].clone())
                     }
-                    err @ Val::Tag { .. } => Err(Flow::Return(err)),
+                    err @ Val::Tag { .. } => {
+                        if let Some(obs) = &self.ctx.observer
+                            && (obs.active_mask() & PROBE_EVAL_ROP) != 0
+                        {
+                            obs.emit(
+                                ProbeEvent::new(
+                                    "roc_eval",
+                                    "rop_short_circuit",
+                                    ProbePhase::Point,
+                                    self.ctx.effective_trace_ctx(),
+                                    "try_err",
+                                )
+                                .with_track(ProbeTrack::Err),
+                            );
+                        }
+                        Err(Flow::Return(err))
+                    }
                     other => Err(Flow::Err(ScriptError::TypeMismatch {
                         expected: "Try(Ok/Err)".to_owned(),
                         found: other.type_name().to_owned(),
@@ -933,6 +993,159 @@ impl<'a> Evaluator<'a> {
         Ok(self.apply_value(&target, args)?)
     }
 
+    /// Evaluates `func` across `items` in parallel using scoped OS threads while preserving
+    /// exact input order and enforcing the parent evaluator's step & memory budgets.
+    fn eval_par_items(&mut self, items: &[Val], func: &Val) -> FlowResult<Vec<Val>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            self.charge_step()?;
+            return Ok(vec![self.apply_value(func, &[items[0].clone()])?]);
+        }
+
+        let max_workers = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .clamp(1, 16)
+            .min(items.len());
+        let chunk_size = items.len().div_ceil(max_workers);
+        let remaining_steps = self.budget.max_steps.saturating_sub(self.steps);
+        let remaining_bytes = self
+            .budget
+            .max_memory_bytes
+            .saturating_sub(self.bytes_allocated);
+        let child_budget = EvalBudget {
+            max_steps: remaining_steps,
+            max_memory_bytes: remaining_bytes,
+            ..self.budget
+        };
+        let host = self.host;
+        let ctx = self.ctx;
+        let parent_trace = ctx.effective_trace_ctx();
+        let emit_par = (ctx.active_probe_mask() & PROBE_EVAL_PAR) != 0;
+        let module_loader = self.module_loader;
+        let project_config = self.project_config.clone();
+        let base_depth = self.call_depth + 1;
+
+        let chunk_results: Vec<FlowResult<(Vec<Val>, u64, usize)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = items
+                .chunks(chunk_size)
+                .enumerate()
+                .map(|(shard_idx, chunk)| {
+                    let cfg = project_config.clone();
+                    let shard_span = parent_trace.child();
+                    let shard_ctx = ctx.with_child_span(shard_span);
+                    scope.spawn(move || {
+                        let started = std::time::Instant::now();
+                        if emit_par && let Some(obs) = &shard_ctx.observer {
+                            obs.emit(
+                                ProbeEvent::new(
+                                    "roc_eval",
+                                    "par_shard",
+                                    ProbePhase::Start,
+                                    shard_span,
+                                    format!("par_shard_{shard_idx}"),
+                                )
+                                .with_attr("shard_idx", shard_idx.to_string())
+                                .with_attr("items", chunk.len().to_string()),
+                            );
+                        }
+                        let mut child = Evaluator {
+                            host,
+                            ctx: &shard_ctx,
+                            budget: child_budget,
+                            steps: 0,
+                            bytes_allocated: 0,
+                            call_depth: base_depth,
+                            module_loader,
+                            project_config: cfg,
+                        };
+                        let mut local_out = Vec::with_capacity(chunk.len());
+                        for item in chunk {
+                            child.charge_step()?;
+                            match child.apply_value(func, std::slice::from_ref(item)) {
+                                Ok(v) => local_out.push(v),
+                                Err(e) => {
+                                    if emit_par && let Some(obs) = &shard_ctx.observer {
+                                        let dur_ns = u64::try_from(started.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX);
+                                        obs.emit(
+                                            ProbeEvent::new(
+                                                "roc_eval",
+                                                "par_shard",
+                                                ProbePhase::End,
+                                                shard_span,
+                                                format!("par_shard_{shard_idx}"),
+                                            )
+                                            .with_track(ProbeTrack::Err)
+                                            .with_duration_ns(dur_ns)
+                                            .with_fuel(child.steps)
+                                            .with_attr("shard_idx", shard_idx.to_string())
+                                            .with_attr("items", chunk.len().to_string()),
+                                        );
+                                    }
+                                    return Err(e.into());
+                                }
+                            }
+                        }
+                        if emit_par && let Some(obs) = &shard_ctx.observer {
+                            let dur_ns =
+                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            obs.emit(
+                                ProbeEvent::new(
+                                    "roc_eval",
+                                    "par_shard",
+                                    ProbePhase::End,
+                                    shard_span,
+                                    format!("par_shard_{shard_idx}"),
+                                )
+                                .with_track(ProbeTrack::Ok)
+                                .with_duration_ns(dur_ns)
+                                .with_fuel(child.steps)
+                                .with_attr("shard_idx", shard_idx.to_string())
+                                .with_attr("items", chunk.len().to_string()),
+                            );
+                        }
+                        Ok((local_out, child.steps, child.bytes_allocated))
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(Flow::Err(ScriptError::HostError {
+                            module: "Par".to_owned(),
+                            function: "map".to_owned(),
+                            message: "parallel worker thread panicked".to_owned(),
+                        }))
+                    })
+                })
+                .collect()
+        });
+
+        let mut out = Vec::with_capacity(items.len());
+        for res in chunk_results {
+            let (chunk_vals, child_steps, child_bytes) = res?;
+            self.steps = self.steps.saturating_add(child_steps);
+            self.bytes_allocated = self.bytes_allocated.saturating_add(child_bytes);
+            if self.steps > self.budget.max_steps {
+                return Err(Flow::Err(ScriptError::FuelExhausted {
+                    limit: self.budget.max_steps,
+                }));
+            }
+            if self.bytes_allocated > self.budget.max_memory_bytes {
+                return Err(Flow::Err(ScriptError::MemoryLimitExceeded {
+                    limit_bytes: self.budget.max_memory_bytes,
+                    attempted_bytes: self.bytes_allocated,
+                }));
+            }
+            out.extend(chunk_vals);
+        }
+        Ok(out)
+    }
+
     /// Dispatches a call into a `HostModule`, supporting evaluator-native higher-order closure
     /// combinators (`Par.try_map!`, `Par.map!`, `Temp.with_dir!`, `Posix.with_exclusive_lock!`,
     /// `Supervisor.with_services!`, `Test.run_case!`) while delegating OS effects to `HostRegistry`.
@@ -941,10 +1154,10 @@ impl<'a> Evaluator<'a> {
         match (module, clean_fn) {
             ("Par", "try_map") if args.len() == 2 => {
                 let items = args[0].as_list("Par.try_map")?.to_vec();
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    self.charge_step()?;
-                    match self.apply_value(&args[1], &[item])? {
+                let mapped = self.eval_par_items(&items, &args[1])?;
+                let mut out = Vec::with_capacity(mapped.len());
+                for val in mapped {
+                    match val {
                         Val::Tag { name, payload } if name.as_ref() == "Ok" => {
                             out.push(payload.first().cloned().unwrap_or(Val::Unit));
                         }
@@ -956,11 +1169,7 @@ impl<'a> Evaluator<'a> {
             }
             ("Par", "map") if args.len() == 2 => {
                 let items = args[0].as_list("Par.map")?.to_vec();
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    self.charge_step()?;
-                    out.push(self.apply_value(&args[1], &[item])?);
-                }
+                let out = self.eval_par_items(&items, &args[1])?;
                 return Ok(Val::list(out));
             }
             ("Temp", "with_dir") if args.len() == 2 => {
@@ -1537,5 +1746,41 @@ main! = |_args| {
         )
         .expect_err("pure sandbox must deny echo!");
         assert_eq!(err.code(), "ERR_SCRIPT_CAPABILITY_DENIED");
+    }
+
+    #[test]
+    fn par_map_runs_concurrently_across_os_threads_and_preserves_order() {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .clamp(1, 4);
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let mut host = HostRegistry::empty();
+        let b = Arc::clone(&barrier);
+        host.register("Sync", "meet", move |_ctx, args| {
+            b.wait();
+            Ok(args.first().cloned().unwrap_or(ScriptValue::Unit))
+        });
+
+        let items: String = (1..=workers)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let src = format!(
+            "app [main!] {{ pf: platform \"std\" }}\nimport pf.Par\nimport pf.Sync\n\nmain! = |_args| Par.map!([{items}], |x| Sync.meet!(x) * 10)\n"
+        );
+        let out = run_script_main(
+            "par_test",
+            &src,
+            CapabilityProfile::Unrestricted,
+            &host,
+            &ScriptContext::default(),
+            EvalBudget::cli_default(),
+            None,
+        )
+        .expect("par_map runs concurrently");
+        let expected: Vec<ScriptValue> = (1..=workers)
+            .map(|n| ScriptValue::I64(i64::try_from(n * 10).expect("i64")))
+            .collect();
+        assert_eq!(out.value, ScriptValue::list(expected));
     }
 }
