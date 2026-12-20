@@ -50,6 +50,8 @@ pub fn call_std_module(
         "DqMode" => crate::orchestrate_dsl::call_dq_mode(func, args),
         "Maintain" => crate::orchestrate_dsl::call_maintain(func, args),
         "Stream" => crate::orchestrate_dsl::call_stream(func, args),
+        "Connect" => crate::connector_dsl::call_connect(func, args),
+        "ContractVerify" => crate::connector_dsl::call_contract_verify(func, args),
         "Bool" => call_bool(func, args),
         _ => Err(ScriptError::UndefinedSymbol {
             name: format!("{module}.{func}"),

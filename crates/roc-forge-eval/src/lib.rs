@@ -3,6 +3,7 @@
 //! interpreter with cooperative fuel metering, memory budgeting, stack-depth guards, and
 //! capability-scoped host function dispatch.
 
+pub mod connector_dsl;
 pub mod env;
 pub mod eval;
 pub mod flow;

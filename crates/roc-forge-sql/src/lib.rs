@@ -5,6 +5,7 @@
 
 pub mod calendar;
 pub mod compiler;
+pub mod connector;
 pub mod env_ops;
 pub mod lifecycle;
 pub mod lineage;
@@ -26,6 +27,11 @@ pub use calendar::{
 pub use compiler::{
     CompiledSqlPlan, CompiledTableProvenance, CteSpec, ExtractedSqlRefs, SqlCompileContext,
     SqlQuerySpec, compile_sql_query, extract_sql_refs, parse_single_statement,
+};
+pub use connector::{
+    AirflowToPorticoMigrationPlan, ConnectorSpec, ContractDriftFinding, ContractDriftKind,
+    ContractProposalStage, ExternalProvider, ExternalRateProfile, OperationalTwinPolicy, SyncMode,
+    WatermarkStrategy, WebhookVerifySpec, validate_secret_ref,
 };
 pub use env_ops::{
     CloneEngine, EnvProfile, EnvSandboxPlan, GdprPurgePlan, MaintenanceEngine, ProfilesConfig,
@@ -1338,5 +1344,39 @@ credential_ref = \"vault://secret/dxp/snowflake\"
         // Zero-secret profile guard rejects plaintext passwords
         let bad_prof = "[envs.prod]\ndialect = \"snowflake\"\ncredential_ref = \"hunter2\"\n";
         assert!(parse_profiles_toml(bad_prof).is_err());
+
+        // ConnectorSpec validation: zero-secret credential ref + lossless Git Bronze + Twin policy
+        let good_gh = ConnectorSpec {
+            connector_id: "gh-equities-repo".to_owned(),
+            provider: ExternalProvider::GitHub,
+            base_url: "https://api.github.com".to_owned(),
+            credential_ref: "vault://secret/dxp/github-app-key".to_owned(),
+            stream_name: "lossless_code".to_owned(),
+            sync_mode: SyncMode::HybridWebhookAndMicrobatch {
+                reconcile_cron: "*/15 * * * *".to_owned(),
+                webhook_source_id: "github_app_hook".to_owned(),
+            },
+            watermark: WatermarkStrategy::LosslessGitPackfile {
+                max_blob_bytes: 10 * 1024 * 1024,
+                dedup_by_blob_sha: true,
+            },
+            rate_profile: ExternalRateProfile::recommended_for(ExternalProvider::GitHub),
+            bronze_s3_prefix: "s3://dxp-lake/bronze/ext/github/".to_owned(),
+            postgres_hot_table: None,
+            webhook: Some(WebhookVerifySpec {
+                signature_header: "X-Hub-Signature-256".to_owned(),
+                delivery_id_header: "X-GitHub-Delivery".to_owned(),
+                hmac_secret_ref: "vault://secret/dxp/gh-webhook".to_owned(),
+            }),
+            twin_policy: None,
+            redact_secrets_before_bronze: true,
+            owner: "platform-eng".to_owned(),
+        };
+        good_gh.validate().expect("valid github connector");
+        assert_eq!(good_gh.spec_sha256().len(), 64);
+
+        let mut bad_cred = good_gh;
+        bad_cred.credential_ref = "ghp_plaintext_secret_token".to_owned();
+        assert!(bad_cred.validate().is_err());
     }
 }
