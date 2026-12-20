@@ -17,6 +17,7 @@ pub use eval::{
     eval_expression, eval_module_function, run_script_main,
 };
 pub use repl::ReplSession;
+pub use sql_dsl::{SqlUnitTestExecutorFn, register_global_sql_unit_test_executor};
 pub use roc_forge_script::{
     Authorized, CapabilityProfile, EvalBudget, HostRegistry, ScriptContext, ScriptError,
     ScriptPipeline, ScriptValue,

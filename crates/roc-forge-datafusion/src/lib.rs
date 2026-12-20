@@ -28,7 +28,7 @@ pub use scalar::RocScalarUdf;
 pub use sql_runner::{
     ModelDagExecutionReport, SqlExecutionOutput, apply_and_register_bitemporal_writes,
     batches_to_bounded_json, execute_model_dag_in_datafusion, execute_sql_plan,
-    register_and_verify_bitemporal_table,
+    register_and_verify_bitemporal_table, run_sql_unit_test_in_datafusion,
 };
 pub use table::RocTableFunction;
 pub use types::{

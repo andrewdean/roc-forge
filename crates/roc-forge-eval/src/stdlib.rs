@@ -39,6 +39,7 @@ pub fn call_std_module(
         "Medallion" => crate::patterns_dsl::call_medallion(func, args),
         "DataVault" => crate::patterns_dsl::call_data_vault(func, args),
         "Semantic" => crate::patterns_dsl::call_semantic(func, args),
+        "Maintenance" => crate::sql_dsl::call_maintenance(func, args),
         "Bool" => call_bool(func, args),
         _ => Err(ScriptError::UndefinedSymbol {
             name: format!("{module}.{func}"),

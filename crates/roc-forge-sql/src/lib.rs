@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compiler;
+pub mod env_ops;
 pub mod lifecycle;
 pub mod lineage;
 pub mod model;
@@ -11,10 +12,20 @@ pub mod patterns;
 pub mod rel;
 pub mod temporal;
 pub mod types;
+pub mod unit_test;
 
 pub use compiler::{
     CompiledSqlPlan, CompiledTableProvenance, CteSpec, ExtractedSqlRefs, SqlCompileContext,
     SqlQuerySpec, compile_sql_query, extract_sql_refs, parse_single_statement,
+};
+pub use env_ops::{
+    CloneEngine, EnvProfile, EnvSandboxPlan, GdprPurgePlan, MaintenanceEngine, ProfilesConfig,
+    TableMaintenancePlan, compile_env_clone_ddl, compile_gdpr_purge_plan,
+    compile_table_maintenance_plan, parse_profiles_toml,
+};
+pub use unit_test::{
+    CompiledUnitTestSql, SqlMockFixture, SqlRowMismatch, SqlUnitTestOutcome, SqlUnitTestSpec,
+    compile_unit_test_sql, diff_expected_rows,
 };
 pub use lifecycle::{
     CompiledSeedModel, DagSelectionOptions, FreshnessReport, FreshnessStatus, ModelSelector,
@@ -1004,5 +1015,82 @@ mod tests {
         assert_eq!(imported.entities[0].id, "desk_summary");
         assert_eq!(imported.saved_queries.len(), 1);
         assert_eq!(imported.saved_queries[0].id, "exec_kpi");
+
+        // 9. Pure-Rust SQL Unit Test compilation, Zero-Copy PR Sandbox Cloning, Profiles & Maintenance/GDPR
+        let ut_spec = SqlUnitTestSpec {
+            name: "test_silver_notional".to_owned(),
+            model: m_silver.clone(),
+            fixtures: vec![SqlMockFixture {
+                input: "ref.bronze_trades".to_owned(),
+                column_types: BTreeMap::from([
+                    ("qty".to_owned(), "DOUBLE".to_owned()),
+                    ("price".to_owned(), "DOUBLE".to_owned()),
+                ]),
+                rows: vec![BTreeMap::from([
+                    ("trade_id".to_owned(), json!("T1")),
+                    ("cusip".to_owned(), json!("037833100")),
+                    ("desk".to_owned(), json!("FX")),
+                    ("qty".to_owned(), json!(100.0)),
+                    ("price".to_owned(), json!(12.5)),
+                    ("trade_ts".to_owned(), json!("2026-12-18T10:00:00Z")),
+                ])],
+            }],
+            expected_rows: vec![BTreeMap::from([
+                ("trade_id".to_owned(), json!("T1")),
+                ("notional_usd".to_owned(), json!(1250.0)),
+            ])],
+            dialect: SqlDialect::DataFusion,
+            order_sensitive: false,
+            float_tolerance: 1e-6,
+        };
+        let compiled_ut = compile_unit_test_sql(&ut_spec).expect("compile unit test");
+        assert!(compiled_ut.rendered_sql.contains("__mock_input_0"));
+        assert!(compiled_ut.rendered_sql.contains("12.5"));
+
+        let prof_toml = "\
+default_env = \"dev\"
+[envs.dev]
+dialect = \"datafusion\"
+catalog = \"dxp_dev\"
+schema_prefix = \"dev_\"
+zero_copy_clone_from = \"prod\"
+[envs.prod]
+dialect = \"snowflake\"
+catalog = \"DXP_PROD\"
+schema_prefix = \"gold_\"
+credential_ref = \"vault://secret/dxp/snowflake\"
+";
+        let prof = parse_profiles_toml(prof_toml).expect("parse profiles");
+        assert_eq!(prof.default_env, "dev");
+        assert_eq!(prof.envs["prod"].dialect, SqlDialect::Snowflake);
+
+        let clone_plan = compile_env_clone_ddl(
+            CloneEngine::SnowflakeZeroCopyClone,
+            "DXP_PROD.GOLD.FCT_TRADES",
+            "pr-412",
+        );
+        assert!(clone_plan.clone_ddl.contains("TRANSIENT TABLE"));
+        assert!(clone_plan.teardown_ddl.contains("DROP TABLE IF EXISTS"));
+
+        let maint = compile_table_maintenance_plan(
+            MaintenanceEngine::Iceberg,
+            "dxp.gold.fct_trades",
+            &[Ident::parse("trade_date").unwrap(), Ident::parse("desk").unwrap()],
+            168,
+        );
+        assert!(maint.compaction_sql.contains("rewrite_data_files"));
+        assert!(maint.retention_sql.contains("expire_snapshots"));
+        assert!(maint.orphan_cleanup_sql.is_some());
+
+        let gdpr = compile_gdpr_purge_plan(
+            MaintenanceEngine::DeltaLake,
+            "dxp.silver.clients",
+            &Ident::parse("client_id").unwrap(),
+            "CL-9910",
+        )
+        .expect("gdpr");
+        assert!(gdpr.delete_sql.contains("DELETE FROM"));
+        assert!(gdpr.physical_purge_sql.contains("VACUUM"));
+        assert!(gdpr.verify_zero_rows_sql.contains("remaining_rows"));
     }
 }

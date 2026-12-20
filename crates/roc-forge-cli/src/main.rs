@@ -2724,6 +2724,17 @@ fn sync_rust_extern_stubs(
 }
 
 fn main() -> ExitCode {
+    // Register live DataFusion 56 SQL unit-test executor so `Model.unit_test(...)` runs real
+    // Arrow/DataFusion SQL against inline mock fixtures inside `roc-forge test --engine=eval`!
+    roc_forge_eval::register_global_sql_unit_test_executor(std::sync::Arc::new(|spec| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime init failed: {e}"))?;
+        rt.block_on(roc_forge_datafusion::run_sql_unit_test_in_datafusion(spec))
+            .map_err(|e| e.to_string())
+    }));
+
     let args: Vec<String> = env::args().skip(1).collect();
     match parse_cli(&args).and_then(run) {
         Ok(()) => ExitCode::SUCCESS,

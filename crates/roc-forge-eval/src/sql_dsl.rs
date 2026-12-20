@@ -3,20 +3,36 @@
 //! and single-pass fused SQL DQ checks (`DqSql.*`).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use roc_forge_script::{ScriptError, ScriptValue};
 use roc_forge_sql::{
-    BitemporalRow, BitemporalSchema, BitemporalSlice, DagSelectionOptions, ExecutionPolicy, Ident,
-    IncomingBitemporalAssertion, IncrementalStrategy, Materialization, ModelDef, ModelId,
-    ModelSelector, ParamName, RelAgg, RelBinOp, RelExpr, RelOrder, RelPlan, SeedDef,
-    SourceFreshnessSpec, SqlCheckSeverity, SqlCheckSpec, SqlCompileContext, SqlDialect, SqlParam,
-    SqlQuerySpec, SystemTimeSpec, ValidTimeSpec, ValidatedModelDag, analyze_column_impact,
+    BitemporalRow, BitemporalSchema, BitemporalSlice, CloneEngine, DagSelectionOptions,
+    ExecutionPolicy, Ident, IncomingBitemporalAssertion, IncrementalStrategy, MaintenanceEngine,
+    Materialization, ModelDef, ModelId, ModelSelector, ParamName, RelAgg, RelBinOp, RelExpr,
+    RelOrder, RelPlan, SeedDef, SourceFreshnessSpec, SqlCheckSeverity, SqlCheckSpec,
+    SqlCompileContext, SqlDialect, SqlMockFixture, SqlParam, SqlQuerySpec, SqlUnitTestOutcome,
+    SqlUnitTestSpec, SystemTimeSpec, ValidTimeSpec, ValidatedModelDag, analyze_column_impact,
     apply_bitemporal_writes, compile_audit_log_sql, compile_bitemporal_invariants_sql,
-    compile_diff_belief_sql, compile_diff_valid_sql, compile_fused_dq_sql, compile_seed_model,
-    compile_source_freshness_sql, compile_sql_query, evaluate_freshness_sla,
-    export_model_to_odcs_json, extract_dag_column_lineage, extract_sql_refs, select_dag_subset,
+    compile_diff_belief_sql, compile_diff_valid_sql, compile_env_clone_ddl, compile_fused_dq_sql,
+    compile_gdpr_purge_plan, compile_seed_model, compile_source_freshness_sql, compile_sql_query,
+    compile_table_maintenance_plan, compile_unit_test_sql, evaluate_freshness_sla,
+    export_model_to_odcs_json, extract_dag_column_lineage, extract_sql_refs, parse_profiles_toml,
+    select_dag_subset,
 };
+
+/// Pluggable live SQL unit-test execution hook (injected by `roc-forge-cli` via `roc-forge-datafusion`
+/// so `roc-forge-eval` stays 100% `wasm32`-clean with zero DataFusion dependency!).
+pub type SqlUnitTestExecutorFn =
+    Arc<dyn Fn(&SqlUnitTestSpec) -> Result<SqlUnitTestOutcome, String> + Send + Sync>;
+
+static GLOBAL_SQL_UNIT_TEST_EXECUTOR: OnceLock<SqlUnitTestExecutorFn> = OnceLock::new();
+
+/// Registers the process-wide live SQL unit-test executor (e.g. DataFusion 56) powering
+/// `Model.unit_test(...)` inside `roc-forge test --engine=eval`.
+pub fn register_global_sql_unit_test_executor(exec: SqlUnitTestExecutorFn) {
+    let _ = GLOBAL_SQL_UNIT_TEST_EXECUTOR.set(exec);
+}
 
 use crate::env::Val;
 use crate::flow::flow_from_model_dag;
@@ -878,6 +894,88 @@ pub fn call_model(func: &str, args: &[Val]) -> Result<Val, ScriptError> {
                 .map_err(|e| err_host(e.to_string()))?;
             Ok(json_to_val(&odcs))
         }
+        "unit_test_sql" => {
+            check_arity("Model.unit_test_sql", args, 2)?;
+            let spec = parse_unit_test_spec(&args[0], &args[1])?;
+            match compile_unit_test_sql(&spec) {
+                Ok(compiled) => {
+                    let j = serde_json::to_value(&compiled).map_err(|e| err_host(e.to_string()))?;
+                    Ok(Val::ok(json_to_val(&j)))
+                }
+                Err(e) => Ok(Val::err(Val::str(e.to_string()))),
+            }
+        }
+        "unit_test" => {
+            check_arity("Model.unit_test", args, 2)?;
+            let spec = parse_unit_test_spec(&args[0], &args[1])?;
+            if let Some(exec) = GLOBAL_SQL_UNIT_TEST_EXECUTOR.get() {
+                match exec(&spec) {
+                    Ok(outcome) => {
+                        let j =
+                            serde_json::to_value(&outcome).map_err(|e| err_host(e.to_string()))?;
+                        Ok(Val::ok(json_to_val(&j)))
+                    }
+                    Err(e) => Ok(Val::err(Val::str(e))),
+                }
+            } else {
+                // Pure sandbox fallback (e.g. wasm32 without DataFusion): still validates & compiles SQL AST
+                match compile_unit_test_sql(&spec) {
+                    Ok(compiled) => {
+                        let outcome = SqlUnitTestOutcome {
+                            test_name: compiled.test_name,
+                            model_id: compiled.model_id,
+                            passed: false,
+                            rendered_sql: compiled.rendered_sql,
+                            expected_row_count: spec.expected_rows.len(),
+                            actual_row_count: 0,
+                            actual_rows: Vec::new(),
+                            mismatches: vec![roc_forge_sql::SqlRowMismatch {
+                                row_index: 0,
+                                column: None,
+                                expected: serde_json::Value::Null,
+                                actual: serde_json::Value::Null,
+                                message: "live SQL unit-test executor not registered in this pure sandbox"
+                                    .to_owned(),
+                            }],
+                        };
+                        let j =
+                            serde_json::to_value(&outcome).map_err(|e| err_host(e.to_string()))?;
+                        Ok(Val::ok(json_to_val(&j)))
+                    }
+                    Err(e) => Ok(Val::err(Val::str(e.to_string()))),
+                }
+            }
+        }
+        "clone_env" => {
+            check_arity("Model.clone_env", args, 3)?;
+            let engine_raw = args[0].as_str("engine")?;
+            let engine = match engine_raw {
+                "iceberg" | "iceberg_branch" => CloneEngine::IcebergBranch,
+                "delta" | "delta_shallow_clone" => CloneEngine::DeltaShallowClone,
+                "databricks" | "databricks_shallow_clone" => CloneEngine::DatabricksShallowClone,
+                "snowflake" | "snowflake_zero_copy_clone" => CloneEngine::SnowflakeZeroCopyClone,
+                "postgres" | "postgresql" | "postgres_schema_copy" => CloneEngine::PostgresSchemaCopy,
+                other => {
+                    return Err(err_host(format!("unknown CloneEngine `{other}`")));
+                }
+            };
+            let source_table = args[1].as_str("source_table")?;
+            let sandbox_id = args[2].as_str("sandbox_id")?;
+            let plan = compile_env_clone_ddl(engine, source_table, sandbox_id);
+            let j = serde_json::to_value(&plan).map_err(|e| err_host(e.to_string()))?;
+            Ok(json_to_val(&j))
+        }
+        "parse_profiles" => {
+            check_arity("Model.parse_profiles", args, 1)?;
+            let toml = args[0].as_str("profiles_toml")?;
+            match parse_profiles_toml(toml) {
+                Ok(cfg) => {
+                    let j = serde_json::to_value(&cfg).map_err(|e| err_host(e.to_string()))?;
+                    Ok(Val::ok(json_to_val(&j)))
+                }
+                Err(e) => Ok(Val::err(Val::str(e.to_string()))),
+            }
+        }
         "to_flow" => {
             check_arity("Model.to_flow", args, 3)?;
             let name = args[0].as_str("Model.to_flow")?;
@@ -891,6 +989,120 @@ pub fn call_model(func: &str, args: &[Val]) -> Result<Val, ScriptError> {
         }
         other => Err(ScriptError::UndefinedSymbol {
             name: format!("Model.{other}"),
+        }),
+    }
+}
+
+fn parse_unit_test_spec(model_val: &Val, cfg_val: &Val) -> Result<SqlUnitTestSpec, ScriptError> {
+    let model: ModelDef = serde_json::from_value(val_to_json(model_val)?)
+        .map_err(|e| err_host(format!("invalid ModelDef in Model.unit_test: {e}")))?;
+    let cfg = as_rec(cfg_val, "Model.unit_test config")?;
+    let name = cfg
+        .get("name")
+        .and_then(|v| v.as_str("name").ok())
+        .unwrap_or("sql_unit_test")
+        .to_owned();
+    let dialect = cfg
+        .get("dialect")
+        .and_then(|v| v.as_str("dialect").ok())
+        .map(SqlDialect::parse)
+        .transpose()
+        .map_err(|e| err_host(e.to_string()))?
+        .unwrap_or(SqlDialect::DataFusion);
+    let order_sensitive = cfg
+        .get("order_sensitive")
+        .and_then(|v| v.as_bool("order_sensitive").ok())
+        .unwrap_or(false);
+    let float_tolerance = cfg
+        .get("float_tolerance")
+        .and_then(|v| v.as_f64("float_tolerance").ok())
+        .unwrap_or(1e-6);
+
+    let fixtures: Vec<SqlMockFixture> = match cfg.get("fixtures") {
+        Some(v) => serde_json::from_value(val_to_json(v)?)
+            .map_err(|e| err_host(format!("invalid fixtures list: {e}")))?,
+        None => Vec::new(),
+    };
+    let expected_rows: Vec<BTreeMap<String, serde_json::Value>> = match cfg.get("expected") {
+        Some(v) => serde_json::from_value(val_to_json(v)?)
+            .map_err(|e| err_host(format!("invalid expected rows list: {e}")))?,
+        None => Vec::new(),
+    };
+
+    Ok(SqlUnitTestSpec {
+        name,
+        model,
+        fixtures,
+        expected_rows,
+        dialect,
+        order_sensitive,
+        float_tolerance,
+    })
+}
+
+fn parse_maintenance_engine(raw: &str) -> Result<MaintenanceEngine, ScriptError> {
+    match raw {
+        "iceberg" => Ok(MaintenanceEngine::Iceberg),
+        "delta" | "delta_lake" => Ok(MaintenanceEngine::DeltaLake),
+        "databricks" => Ok(MaintenanceEngine::Databricks),
+        "snowflake" => Ok(MaintenanceEngine::Snowflake),
+        "postgres" | "postgresql" => Ok(MaintenanceEngine::PostgreSql),
+        other => Err(err_host(format!("unknown MaintenanceEngine `{other}`"))),
+    }
+}
+
+/// Dispatches Table Maintenance, Compaction, Snapshot Retention & GDPR Erasure (`Maintenance.*`).
+pub fn call_maintenance(func: &str, args: &[Val]) -> Result<Val, ScriptError> {
+    match func {
+        "compaction" => {
+            check_arity("Maintenance.compaction", args, 2)?;
+            let table = args[0].as_str("table")?;
+            let cfg = as_rec(&args[1], "Maintenance.compaction config")?;
+            let engine = parse_maintenance_engine(
+                cfg.get("engine")
+                    .and_then(|v| v.as_str("engine").ok())
+                    .unwrap_or("iceberg"),
+            )?;
+            let cluster_cols = cfg
+                .get("cluster_cols")
+                .map(|v| parse_ident_list(v, "cluster_cols"))
+                .transpose()?
+                .unwrap_or_default();
+            let retain_hours = cfg
+                .get("retain_hours")
+                .and_then(|v| v.as_i64("retain_hours").ok())
+                .unwrap_or(168)
+                .max(1) as u32;
+            let plan = compile_table_maintenance_plan(engine, table, &cluster_cols, retain_hours);
+            let j = serde_json::to_value(&plan).map_err(|e| err_host(e.to_string()))?;
+            Ok(json_to_val(&j))
+        }
+        "gdpr_purge" => {
+            check_arity("Maintenance.gdpr_purge", args, 2)?;
+            let table = args[0].as_str("table")?;
+            let cfg = as_rec(&args[1], "Maintenance.gdpr_purge config")?;
+            let engine = parse_maintenance_engine(
+                cfg.get("engine")
+                    .and_then(|v| v.as_str("engine").ok())
+                    .unwrap_or("iceberg"),
+            )?;
+            let subject_col = Ident::parse(
+                cfg.get("subject_col")
+                    .and_then(|v| v.as_str("subject_col").ok())
+                    .ok_or_else(|| err_host("gdpr_purge requires subject_col"))?,
+            )
+            .map_err(|e| err_host(e.to_string()))?;
+            let subject_id = cfg
+                .get("subject_id")
+                .and_then(|v| v.as_str("subject_id").ok())
+                .ok_or_else(|| err_host("gdpr_purge requires subject_id"))?;
+            let plan = compile_gdpr_purge_plan(engine, table, &subject_col, subject_id)
+                .map_err(|e| err_host(e.to_string()))?;
+            let j = serde_json::to_value(&plan).map_err(|e| err_host(e.to_string()))?;
+            Ok(json_to_val(&j))
+        }
+        other => Err(ScriptError::UndefinedSymbol {
+            name: format!("Maintenance.{other}"),
         }),
     }
 }

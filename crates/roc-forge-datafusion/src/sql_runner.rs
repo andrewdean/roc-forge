@@ -13,8 +13,9 @@ use datafusion::prelude::SessionContext;
 use roc_forge_sql::{
     BitemporalRow, BitemporalSchema, BitemporalSplitOutcome, CompiledSqlPlan,
     IncomingBitemporalAssertion, ModelId, SqlCompileContext, SqlDialect, SqlQuerySpec,
-    ValidatedModelDag, apply_bitemporal_writes, compile_bitemporal_invariants_sql,
-    compile_sql_query,
+    SqlUnitTestOutcome, SqlUnitTestSpec, ValidatedModelDag, apply_bitemporal_writes,
+    compile_bitemporal_invariants_sql, compile_sql_query, compile_unit_test_sql,
+    diff_expected_rows,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -386,6 +387,50 @@ pub fn batches_to_bounded_json(batches: &[RecordBatch], max_rows: usize) -> Vec<
         }
     }
     out
+}
+
+/// Executes a declarative [`SqlUnitTestSpec`] LIVE in an isolated in-process DataFusion 56
+/// [`SessionContext`] using its inline mock `WITH` fixtures, then diffs actual Arrow output rows
+/// against `spec.expected_rows`!
+pub async fn run_sql_unit_test_in_datafusion(
+    spec: &SqlUnitTestSpec,
+) -> Result<SqlUnitTestOutcome, RocUdfError> {
+    let compiled =
+        compile_unit_test_sql(spec).map_err(|e| RocUdfError::Execution(e.to_string()))?;
+    let ctx = SessionContext::new();
+    let df = ctx
+        .sql(&compiled.rendered_sql)
+        .await
+        .map_err(|e| RocUdfError::Execution(format!("unit test SQL plan error: {e}")))?;
+    let batches = df
+        .collect()
+        .await
+        .map_err(|e| RocUdfError::Execution(format!("unit test SQL exec error: {e}")))?;
+
+    let json_rows = batches_to_bounded_json(&batches, 10_000);
+    let actual_rows: Vec<BTreeMap<String, JsonValue>> = json_rows
+        .into_iter()
+        .filter_map(|v| match v {
+            JsonValue::Object(map) => Some(map.into_iter().collect()),
+            _ => None,
+        })
+        .collect();
+    let mismatches = diff_expected_rows(
+        &spec.expected_rows,
+        &actual_rows,
+        spec.order_sensitive,
+        spec.float_tolerance,
+    );
+    Ok(SqlUnitTestOutcome {
+        test_name: spec.name.clone(),
+        model_id: spec.model.id.as_str().to_owned(),
+        passed: mismatches.is_empty(),
+        rendered_sql: compiled.rendered_sql,
+        expected_row_count: spec.expected_rows.len(),
+        actual_row_count: actual_rows.len(),
+        actual_rows,
+        mismatches,
+    })
 }
 
 #[cfg(test)]
