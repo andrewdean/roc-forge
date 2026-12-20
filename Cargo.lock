@@ -7610,7 +7610,7 @@ dependencies = [
 
 [[package]]
 name = "roc-cli-std"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow-array 58.4.2",
  "arrow-cast 58.4.2",
@@ -7674,11 +7674,11 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-bindgen"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "roc-forge-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "roc-cli-std",
  "roc-forge-bindgen",
@@ -7696,7 +7696,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-codegen"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "roc-forge-hir",
  "roc-forge-syntax",
@@ -7705,7 +7705,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-datafusion"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
@@ -7724,7 +7724,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-eval"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "regex",
  "roc-forge-hir",
@@ -7737,14 +7737,14 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-hir"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "roc-forge-syntax",
 ]
 
 [[package]]
 name = "roc-forge-script"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "roc-forge-hir",
  "roc-forge-syntax",
@@ -7755,7 +7755,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-sql"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "roc-forge-script",
  "serde",
@@ -7766,11 +7766,11 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-syntax"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "roc-forge-types"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "roc-forge-hir",
  "roc-forge-syntax",
@@ -7778,7 +7778,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-wasm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "roc-forge-codegen",
  "roc-forge-eval",
