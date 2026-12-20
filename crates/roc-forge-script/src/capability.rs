@@ -12,8 +12,8 @@ pub const BUILTIN_PURE_MODULES: &[&str] = &[
     "Asset", "Bool", "Calendar", "Cdc", "Connect", "ContractVerify", "DataVault", "Deps", "Dict",
     "DqMode", "DqSql", "Expect", "F64", "Flow", "I64", "Incremental", "Intl", "Json", "Kimball",
     "LatePolicy", "List", "Maintain", "Maintenance", "Math", "Medallion", "Model", "Num",
-    "Partition", "Regex", "Rel", "Result", "Scd", "Semantic", "Set", "Sql", "Str", "Stream",
-    "Temporal", "Trigger", "Try", "U64", "U8",
+    "Partition", "Regex", "Rel", "Result", "Rights", "Scd", "Semantic", "Set", "Sql", "Str",
+    "Stream", "Temporal", "Trigger", "Try", "U64", "U8", "Unstructured",
 ];
 
 /// Governance classification tier for a Roc script.

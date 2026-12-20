@@ -14,9 +14,11 @@ pub mod model;
 pub mod orchestrate;
 pub mod patterns;
 pub mod rel;
+pub mod rights;
 pub mod temporal;
 pub mod types;
 pub mod unit_test;
+pub mod unstructured;
 
 pub use calendar::{
     BuiltInCalendar, CalendarDefinition, CalendarExpr, CalendarOverride, CalendarOverrideAction,
@@ -68,6 +70,19 @@ pub use orchestrate::{
     StreamPipelineSpec, StreamWindowSpec, TriggerSpec, ValidatedAssetGraph, validate_asset_graph,
 };
 pub use rel::{RelAgg, RelAsOfJoin, RelBinOp, RelExpr, RelOrder, RelPlan, RelSource};
+pub use rights::{
+    ApprovalGate, AttributionSurface, CommercialEconomics, ComposedDerivedPolicy, CostTier,
+    DeprecationNotifyChannel, DerivedWorksPolicy, GrantMode, KmsCmkStrategy, LegalHoldAccessMode,
+    LegalHoldScope, LegalHoldSpec, LicenseBasis, MigrationOption, MigrationTopology,
+    NonRenewalNotice, PepTarget, PolicyLifecycleStatus, PolicyObligation, ProvenanceEnvelope,
+    RetentionAndShreddingPolicy, RightsPolicyIr, TerminationAction, UsageRightsMatrix,
+    bloomberg_dlplus_template, compose_policy_lattice, lseg_ticks_template,
+    morningstar_research_template, sec_edgar_public_template,
+};
+pub use unstructured::{
+    BudgetGuard, CatalogProductSpec, ChunkingPolicy, DeliveryChannel, DetonationProfile,
+    DistributionSpec, LatencyTier, SecurityDomain, UnstructuredIngestSpec, UnstructuredSourceKind,
+};
 pub use temporal::{
     BITEMPORAL_INFINITY_TS, BitemporalDiffKind, BitemporalRow, BitemporalSchema, BitemporalSlice,
     BitemporalSplitOutcome, BitemporalWriteMode, IncomingBitemporalAssertion, SystemTimeSpec,
@@ -1378,5 +1393,116 @@ credential_ref = \"vault://secret/dxp/snowflake\"
         let mut bad_cred = good_gh;
         bad_cred.credential_ref = "ghp_plaintext_secret_token".to_owned();
         assert!(bad_cred.validate().is_err());
+    }
+
+    #[test]
+    fn rights_policy_lattice_blocks_commingling_and_enforces_human_vs_agent_obo() {
+        let bbg = bloomberg_dlplus_template(
+            "2.0.0",
+            "2027-01-01T00:00:00Z",
+            1_798_761_600,
+            Some("2028-12-31T23:59:59Z"),
+            Some(1_861_919_999),
+            PolicyLifecycleStatus::ScheduledFuture,
+        );
+        let lseg = lseg_ticks_template();
+        let mstar = morningstar_research_template();
+        let sec = sec_edgar_public_template();
+
+        // Human seat display allowed, AI Agent OBO explicitly DENIED!
+        assert!(bbg.rights.human_display_internal.is_permitted());
+        assert!(!bbg.rights.ai_agent_obo_inference.is_permitted());
+        assert!(!bbg.is_in_force_at(1_760_000_000)); // future-dated
+        assert!(bbg.is_in_force_at(1_800_000_000));
+
+        // Bloomberg + LSEG commingling FAILS at compile time!
+        let commingle = compose_policy_lattice(
+            "gold_signal",
+            &[
+                ("urn:dxp:dist:source_aligned.bbg_ticks.dlplus_daily", &bbg),
+                ("urn:dxp:dist:source_aligned.lseg_ticks.realtime", &lseg),
+            ],
+            Some("LEGAL-ATT-1"),
+        );
+        assert!(commingle.is_err());
+
+        // Morningstar derived works FAILS at compile time!
+        let mstar_derived = compose_policy_lattice(
+            "gold_research",
+            &[("urn:dxp:dist:source_aligned.morningstar_pdfs", &mstar)],
+            Some("LEGAL-ATT-1"),
+        );
+        assert!(mstar_derived.is_err());
+
+        // Bloomberg + SEC EDGAR without Legal attestation FAILS; with Legal attestation SUCCEEDS
+        // and propagates provenance, attribution, and ai_agent_obo = Denied!
+        assert!(
+            compose_policy_lattice(
+                "gold_composite",
+                &[
+                    ("urn:dxp:dist:source_aligned.bbg_eq_eod", &bbg),
+                    ("urn:dxp:dist:source_aligned.sec_edgar_10k", &sec),
+                ],
+                None
+            )
+            .is_err()
+        );
+        let composed = compose_policy_lattice(
+            "gold_composite",
+            &[
+                ("urn:dxp:dist:source_aligned.bbg_eq_eod", &bbg),
+                ("urn:dxp:dist:source_aligned.sec_edgar_10k", &sec),
+            ],
+            Some("LEGAL-ATT-2026-99"),
+        )
+        .expect("attested derived policy");
+        assert!(!composed.effective_rights.ai_agent_obo_inference.is_permitted());
+        assert_eq!(composed.provenance.origin_vendors.len(), 2);
+        assert_eq!(composed.provenance.origin_systems_of_record.len(), 2);
+        assert!(!composed.provenance.attribution_notices.is_empty());
+
+        // Untrusted internet source (X) MUST deploy in UntrustedDmz, never PrivateCore!
+        let mut x_spec = UnstructuredIngestSpec {
+            source_id: "source_aligned.x_equities_stream".to_owned(),
+            source_kind: UnstructuredSourceKind::XSentiment,
+            provider_id: "vendor:x_corp".to_owned(),
+            system_of_record: "sor:x_api_v2".to_owned(),
+            rights_policy_id: "pol.x.api_v2.sentiment".to_owned(),
+            catalog_tags: vec!["Source Aligned".to_owned()],
+            security_domain: SecurityDomain::PrivateCore,
+            endpoint_or_uri: "https://api.x.com/2/tweets/search/stream".to_owned(),
+            credential_ref: Some("vault://dmz/x-api/bearer".to_owned()),
+            user_agent: None,
+            bronze_cas_uri: "s3://dxp-lake/bronze/unstructured/blobs/".to_owned(),
+            rate_profile: ExternalRateProfile {
+                max_rps: 5.0,
+                burst_capacity: 5,
+                max_in_flight: 1,
+                min_spacing_ms: 200,
+                latency_slo_ms: Some(1000),
+                respect_retry_after: true,
+                peak_utc_start_hour: None,
+                peak_utc_end_hour: None,
+                peak_multiplier: None,
+            },
+            budget_guard: Some(BudgetGuard {
+                max_daily_reads: 75_000,
+                max_monthly_reads: 2_500_000,
+                warn_pct: 80,
+                hard_stop_pct: 95,
+                estimated_unit_cost_usd: 0.005,
+            }),
+            enforce_robots_and_tdm_rep: true,
+            acl_fast_path: false,
+            compliance_deletion_cron: Some("0 */6 * * *".to_owned()),
+            chunking: ChunkingPolicy::default(),
+        };
+        assert!(x_spec.validate().is_err()); // PrivateCore rejected for X!
+        x_spec.security_domain = SecurityDomain::UntrustedDmz {
+            detonation_profile: DetonationProfile::StrictCdrAndPromptScreen,
+            handoff_s3_uri: "s3://dxp-dmz-detonated-stage/x/".to_owned(),
+            attestation_kms_key_ref: "aws-kms://dmz-cdr-signer".to_owned(),
+        };
+        x_spec.validate().expect("DMZ X spec valid");
     }
 }

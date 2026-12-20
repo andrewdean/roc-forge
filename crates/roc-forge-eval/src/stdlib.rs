@@ -52,6 +52,8 @@ pub fn call_std_module(
         "Stream" => crate::orchestrate_dsl::call_stream(func, args),
         "Connect" => crate::connector_dsl::call_connect(func, args),
         "ContractVerify" => crate::connector_dsl::call_contract_verify(func, args),
+        "Rights" => crate::rights_unstructured_dsl::call_rights(func, args),
+        "Unstructured" => crate::rights_unstructured_dsl::call_unstructured(func, args),
         "Bool" => call_bool(func, args),
         _ => Err(ScriptError::UndefinedSymbol {
             name: format!("{module}.{func}"),
