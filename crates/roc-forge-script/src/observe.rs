@@ -28,7 +28,13 @@ pub const PROBE_COMPUTE_WASM: u64 = 1 << 9;
 pub const PROBE_DQ_MEDIA: u64 = 1 << 10;
 pub const PROBE_ASYNC_POLL: u64 = 1 << 11;
 pub const PROBE_PROC: u64 = 1 << 12;
-pub const PROBE_ALL: u64 = (1 << 13) - 1;
+pub const PROBE_ORCH_EVENT: u64 = 1 << 13;
+pub const PROBE_ORCH_BARRIER: u64 = 1 << 14;
+pub const PROBE_ORCH_WATCHDOG: u64 = 1 << 15;
+pub const PROBE_SQL_EXEC: u64 = 1 << 16;
+pub const PROBE_UDF_BATCH: u64 = 1 << 17;
+pub const PROBE_STREAM_WINDOW: u64 = 1 << 18;
+pub const PROBE_ALL: u64 = (1 << 19) - 1;
 
 static SPAN_SEQ: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
@@ -85,6 +91,7 @@ mod hex_u128 {
 mod hex_u64 {
     use serde::{Deserialize, Deserializer, Serializer};
 
+    #[allow(clippy::trivially_copy_pass_by_ref)]
     pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&format!("{v:016x}"))
     }

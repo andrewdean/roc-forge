@@ -87,6 +87,21 @@ pub fn parse_profiles_toml(toml_text: &str) -> Result<ProfilesConfig, SqlError> 
             "profiles.toml must declare at least one `[envs.<name>]` section".to_owned(),
         ));
     }
+    for (env_name, prof) in &envs {
+        if let Some(cred) = &prof.credential_ref {
+            let valid_scheme = cred.starts_with("env:")
+                || cred.starts_with("env://")
+                || cred.starts_with("vault://")
+                || cred.starts_with("aws-sm://")
+                || cred.starts_with("gcp-sm://")
+                || cred.starts_with("k8s-secret://");
+            if !valid_scheme {
+                return Err(SqlError::InvalidSpec(format!(
+                    "profile `{env_name}` credential_ref must use a secret reference scheme (`env://`, `vault://`, `aws-sm://`, `gcp-sm://`, `k8s-secret://`) — plaintext credentials are forbidden"
+                )));
+            }
+        }
+    }
     Ok(ProfilesConfig { default_env, envs })
 }
 
@@ -181,14 +196,30 @@ pub fn compile_env_clone_ddl(
 // ---------------------------------------------------------------------------
 
 /// Target storage engine for table maintenance & GDPR lifecycle DDL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaintenanceEngine {
+    #[default]
     Iceberg,
     DeltaLake,
     Databricks,
     Snowflake,
     PostgreSql,
+}
+
+impl MaintenanceEngine {
+    pub fn parse(raw: &str) -> Result<Self, SqlError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "iceberg" | "iceberg_branch" => Ok(Self::Iceberg),
+            "delta" | "delta_lake" | "delta_lake_swap" => Ok(Self::DeltaLake),
+            "databricks" | "databricks_clone_swap" => Ok(Self::Databricks),
+            "postgres" | "postgresql" | "postgres_shadow_swap" => Ok(Self::PostgreSql),
+            "snowflake" | "snowflake_table_swap" => Ok(Self::Snowflake),
+            other => Err(SqlError::InvalidSpec(format!(
+                "unknown maintenance engine `{other}`"
+            ))),
+        }
+    }
 }
 
 /// Generated table compaction, clustering/Z-order, and snapshot/orphan cleanup SQL bundle.

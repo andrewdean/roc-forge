@@ -32,8 +32,9 @@ pub use observe::{
     FlowObserver, NoopObserver, PROBE_ALL, PROBE_ASYNC_POLL, PROBE_COMPUTE_FLIGHT,
     PROBE_COMPUTE_THROTTLE, PROBE_COMPUTE_WASM, PROBE_DQ_MEDIA, PROBE_EVAL_FN, PROBE_EVAL_PAR,
     PROBE_EVAL_ROP, PROBE_FLOW_CUSTOM, PROBE_FLOW_RUN, PROBE_FLOW_STEP, PROBE_FLOW_WAVE,
-    PROBE_NONE, PROBE_PROC, ProbeEvent, ProbePhase, ProbeTrack, SpanLink, W3cTraceContext,
-    hash_symbol_u64, next_nonzero_u64, now_unix_ns_approx,
+    PROBE_NONE, PROBE_ORCH_BARRIER, PROBE_ORCH_EVENT, PROBE_ORCH_WATCHDOG, PROBE_PROC,
+    PROBE_SQL_EXEC, PROBE_STREAM_WINDOW, PROBE_UDF_BATCH, ProbeEvent, ProbePhase, ProbeTrack,
+    SpanLink, W3cTraceContext, hash_symbol_u64, next_nonzero_u64, now_unix_ns_approx,
 };
 pub use pipeline::{Authorized, ScriptPipeline, Unverified, Verified};
 pub use value::ScriptValue;

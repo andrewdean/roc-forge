@@ -3,6 +3,7 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::ArrayRef;
 use arrow_schema::DataType;
@@ -13,8 +14,8 @@ use datafusion::logical_expr::{
 use roc_forge_eval::Evaluator;
 use roc_forge_hir::{Int64Mode, ProjectConfig};
 use roc_forge_script::{
-    Authorized, CapabilityProfile, EvalBudget, HostRegistry, ScriptContext, ScriptPipeline,
-    ScriptValue,
+    Authorized, CapabilityProfile, EvalBudget, FlowObserver, HostRegistry, ScriptContext,
+    ScriptPipeline, ScriptValue,
 };
 use roc_forge_wasm::{
     CoreBatchOutput, CoreBatchReturn, CoreColumnSlice, WasmScriptEngine, compile_direct_wasm,
@@ -70,6 +71,7 @@ pub struct RocScalarUdf {
     null_behavior: NullBehavior,
     budget: EvalBudget,
     backend: ScalarBackend,
+    observer: Option<Arc<dyn FlowObserver>>,
 }
 
 impl fmt::Debug for RocScalarUdf {
@@ -195,7 +197,15 @@ impl RocScalarUdf {
             null_behavior,
             budget,
             backend,
+            observer: None,
         })
+    }
+
+    /// Attaches a per-UDF [`FlowObserver`] for `PROBE_UDF_BATCH` telemetry.
+    #[must_use]
+    pub fn with_observer(mut self, observer: Arc<dyn FlowObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Returns whether this UDF is executing on pooled Direct WASM (`"direct_wasm"`) or `"eval"`.
@@ -368,9 +378,33 @@ impl ScalarUDFImpl for RocScalarUdf {
             .map(|cv| cv.to_array(num_rows))
             .collect::<DfResult<Vec<_>>>()?;
 
-        let out_array = match self.backend {
-            ScalarBackend::DirectWasm { .. } => self.eval_direct_wasm(&arrays)?,
-            ScalarBackend::Eval { .. } => self.eval_interpreter(&arrays, num_rows)?,
+        let out_array = if let Some(obs) = crate::active_udf_batch_observer(self.observer.as_ref()) {
+            let started = Instant::now();
+            let input_bytes: u64 = arrays
+                .iter()
+                .map(|a| u64::try_from(a.get_buffer_memory_size()).unwrap_or(0))
+                .sum();
+            let res = match self.backend {
+                ScalarBackend::DirectWasm { .. } => self.eval_direct_wasm(&arrays),
+                ScalarBackend::Eval { .. } => self.eval_interpreter(&arrays, num_rows),
+            };
+            let dur_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            crate::emit_udf_batch_probe(
+                obs.as_ref(),
+                &self.sql_name,
+                self.engine_label(),
+                num_rows,
+                dur_ns,
+                0,
+                input_bytes,
+                res.is_ok(),
+            );
+            res?
+        } else {
+            match self.backend {
+                ScalarBackend::DirectWasm { .. } => self.eval_direct_wasm(&arrays)?,
+                ScalarBackend::Eval { .. } => self.eval_interpreter(&arrays, num_rows)?,
+            }
         };
 
         if all_scalar {

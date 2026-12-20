@@ -6,6 +6,7 @@
 pub mod env;
 pub mod eval;
 pub mod flow;
+pub mod orchestrate_dsl;
 pub mod pattern;
 pub mod patterns_dsl;
 pub mod repl;

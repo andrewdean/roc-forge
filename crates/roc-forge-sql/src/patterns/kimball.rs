@@ -246,20 +246,42 @@ pub fn compile_date_spine_model(
         .unwrap_or(start_year)
         .min(start_year + 25);
 
-    let is_nyse = spec.calendar.eq_ignore_ascii_case("nyse-trading")
-        || spec.calendar.eq_ignore_ascii_case("trading");
-    let trading_expr = if is_nyse {
-        let holidays = nyse_holidays_for_range(start_year, end_year);
-        let hol_list = holidays
-            .iter()
-            .map(|h| format!("DATE '{h}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "CASE WHEN EXTRACT(DOW FROM calendar_date) IN (0, 6) OR calendar_date IN ({hol_list}) THEN FALSE ELSE TRUE END"
-        )
+    let cal_reg = crate::calendar::CalendarRegistry::with_standard_markets();
+    let cal_expr = crate::calendar::CalendarExpr::parse(&spec.calendar).ok();
+    let use_cal = cal_expr.is_some() && !spec.calendar.eq_ignore_ascii_case("standard");
+    let (trading_expr, half_day_expr) = if let (true, Some(expr)) = (use_cal, cal_expr) {
+        let holidays = cal_reg
+            .closed_weekdays_in_years(&expr, start_year, end_year)
+            .unwrap_or_default();
+        let half_days = cal_reg
+            .half_days_in_years(&expr, start_year, end_year)
+            .unwrap_or_default();
+        let t_expr = if holidays.is_empty() {
+            "CASE WHEN EXTRACT(DOW FROM calendar_date) IN (0, 6) THEN FALSE ELSE TRUE END"
+                .to_owned()
+        } else {
+            let hol_list = holidays
+                .iter()
+                .map(|h| format!("DATE '{h}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "CASE WHEN EXTRACT(DOW FROM calendar_date) IN (0, 6) OR calendar_date IN ({hol_list}) THEN FALSE ELSE TRUE END"
+            )
+        };
+        let hd_expr = if half_days.is_empty() {
+            "FALSE".to_owned()
+        } else {
+            let hd_list = half_days
+                .iter()
+                .map(|h| format!("DATE '{h}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("CASE WHEN calendar_date IN ({hd_list}) THEN TRUE ELSE FALSE END")
+        };
+        (t_expr, hd_expr)
     } else {
-        "TRUE".to_owned()
+        ("TRUE".to_owned(), "FALSE".to_owned())
     };
 
     let sql = format!(
@@ -275,7 +297,8 @@ pub fn compile_date_spine_model(
            EXTRACT(MONTH FROM calendar_date) AS calendar_month,\n    \
            EXTRACT(DAY FROM calendar_date) AS day_of_month,\n    \
            CASE WHEN EXTRACT(DOW FROM calendar_date) IN (0, 6) THEN TRUE ELSE FALSE END AS is_weekend,\n    \
-           {trading_expr} AS is_trading_day\n  \
+           {trading_expr} AS is_trading_day,\n    \
+           {half_day_expr} AS is_half_day\n  \
          FROM __spine\n),\n\
          __trading_seq AS (\n  \
          SELECT\n    \
@@ -294,6 +317,7 @@ pub fn compile_date_spine_model(
            c.day_of_month,\n  \
            c.is_weekend,\n  \
            c.is_trading_day,\n  \
+           c.is_half_day,\n  \
            COALESCE(ts.prev_t_date, MAX(CASE WHEN c.is_trading_day THEN c.calendar_date END) OVER (ORDER BY c.calendar_date ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)) AS prev_trading_date,\n  \
            COALESCE(ts.t_plus_1_date, MIN(CASE WHEN c.is_trading_day THEN c.calendar_date END) OVER (ORDER BY c.calendar_date ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)) AS next_trading_date,\n  \
            ts.t_plus_1_date AS t_plus_1_settle_date,\n  \

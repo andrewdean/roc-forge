@@ -17,11 +17,74 @@ pub mod table;
 pub mod types;
 pub mod window;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{AggregateUDF, ScalarUDF, WindowUDF};
+use roc_forge_script::{FlowObserver, PROBE_UDF_BATCH, ProbeEvent, ProbePhase, ProbeTrack, W3cTraceContext};
 use roc_forge_wasm::WasmScriptEngine;
+
+static UDF_PROBE_FAST_FLAG: AtomicBool = AtomicBool::new(false);
+static GLOBAL_UDF_OBSERVER: RwLock<Option<Arc<dyn FlowObserver>>> = RwLock::new(None);
+
+/// Installs (or clears) a process-wide [`FlowObserver`] for `PROBE_UDF_BATCH` telemetry on
+/// DataFusion Roc UDF invocations. When unset, the hot path performs a single relaxed atomic load.
+pub fn set_global_udf_observer(observer: Option<Arc<dyn FlowObserver>>) {
+    UDF_PROBE_FAST_FLAG.store(observer.is_some(), Ordering::Relaxed);
+    if let Ok(mut guard) = GLOBAL_UDF_OBSERVER.write() {
+        *guard = observer;
+    }
+}
+
+/// Returns the active [`FlowObserver`] if `PROBE_UDF_BATCH` is enabled (zero-lock fast path when unset).
+pub(crate) fn active_udf_batch_observer(
+    local: Option<&Arc<dyn FlowObserver>>,
+) -> Option<Arc<dyn FlowObserver>> {
+    if let Some(obs) = local {
+        if (obs.active_mask() & PROBE_UDF_BATCH) != 0 {
+            return Some(Arc::clone(obs));
+        }
+    }
+    if !UDF_PROBE_FAST_FLAG.load(Ordering::Relaxed) {
+        return None;
+    }
+    let guard = GLOBAL_UDF_OBSERVER.read().ok()?;
+    let obs = guard.as_ref()?;
+    if (obs.active_mask() & PROBE_UDF_BATCH) != 0 {
+        Some(Arc::clone(obs))
+    } else {
+        None
+    }
+}
+
+/// Emits a `roc_udf::batch_eval` [`ProbeEvent`] linked to the active trace context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_udf_batch_probe(
+    obs: &dyn FlowObserver,
+    udf_name: &str,
+    backend: &str,
+    num_rows: usize,
+    duration_ns: u64,
+    fuel_consumed: u64,
+    bytes_processed: u64,
+    ok: bool,
+) {
+    let ev = ProbeEvent::new(
+        "roc_udf",
+        "batch_eval",
+        ProbePhase::End,
+        W3cTraceContext::new_root(true),
+        udf_name,
+    )
+    .with_track(if ok { ProbeTrack::Ok } else { ProbeTrack::Err })
+    .with_duration_ns(duration_ns)
+    .with_fuel(fuel_consumed)
+    .with_bytes(bytes_processed)
+    .with_attr("backend", backend)
+    .with_attr("num_rows", num_rows.to_string());
+    obs.emit(ev);
+}
 
 pub use aggregate::{MonoidLawReport, RocMonoidalUdaf};
 pub use scalar::RocScalarUdf;
@@ -479,5 +542,75 @@ generate = |max_tier| {
         assert_eq!(join_batches[0].column(1).as_string::<i32>().value(0), "AAA");
         assert_eq!(join_batches[0].column(1).as_string::<i32>().value(1), "AA");
         assert_eq!(join_batches[0].column(2).as_primitive::<Int64Type>().value(0), 1);
+    }
+
+    #[tokio::test]
+    async fn scalar_udf_emits_probe_udf_batch_only_when_bit_enabled() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct RecordingObserver {
+            mask: AtomicU64,
+            events: Mutex<Vec<ProbeEvent>>,
+        }
+        impl FlowObserver for RecordingObserver {
+            fn active_mask(&self) -> u64 {
+                self.mask.load(Ordering::Relaxed)
+            }
+            fn emit(&self, event: ProbeEvent) {
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let obs = Arc::new(RecordingObserver {
+            mask: AtomicU64::new(0),
+            events: Mutex::new(Vec::new()),
+        });
+        let engine = Arc::new(WasmScriptEngine::new().expect("wasm engine"));
+        let udf = RocScalarUdf::compile(
+            "roc_double_px",
+            "DoublePx",
+            "module [run]\nrun = |x| x * 2.0\n",
+            "run",
+            vec![UdfArrowType::Float64],
+            UdfArrowType::Float64,
+            NullBehavior::NullPropagating,
+            UdfVolatility::Immutable,
+            UdfEnginePreference::Eval,
+            EvalBudget::data_udf_default(),
+            engine,
+        )
+        .expect("compile udf")
+        .with_observer(obs.clone());
+
+        let ctx = SessionContext::new();
+        ctx.register_udf(ScalarUDF::from(udf));
+
+        // 1. Mask == 0 -> zero probes emitted!
+        let _ = ctx.sql("SELECT roc_double_px(21.0)").await.unwrap().collect().await.unwrap();
+        assert!(obs.events.lock().unwrap().is_empty());
+
+        // 2. Enable PROBE_UDF_BATCH -> emits roc_udf::batch_eval with backend & num_rows!
+        obs.mask.store(PROBE_UDF_BATCH, Ordering::Relaxed);
+        let batches = ctx
+            .sql("SELECT roc_double_px(21.0) AS v")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let val = batches[0]
+            .column(0)
+            .as_primitive::<arrow_array::types::Float64Type>()
+            .value(0);
+        assert!((val - 42.0).abs() < 1e-6);
+
+        let captured = obs.events.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].provider, "roc_udf");
+        assert_eq!(captured[0].probe, "batch_eval");
+        assert_eq!(captured[0].name, "roc_double_px");
+        assert_eq!(captured[0].attributes.get("backend").map(String::as_str), Some("eval"));
+        assert_eq!(captured[0].attributes.get("num_rows").map(String::as_str), Some("1"));
     }
 }

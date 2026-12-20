@@ -3,17 +3,26 @@
 
 #![forbid(unsafe_code)]
 
+pub mod calendar;
 pub mod compiler;
 pub mod env_ops;
 pub mod lifecycle;
 pub mod lineage;
+pub mod maintenance;
 pub mod model;
+pub mod orchestrate;
 pub mod patterns;
 pub mod rel;
 pub mod temporal;
 pub mod types;
 pub mod unit_test;
 
+pub use calendar::{
+    BuiltInCalendar, CalendarDefinition, CalendarExpr, CalendarOverride, CalendarOverrideAction,
+    CalendarRegistry, CalendarScope, ClosureType, CompositeDayStatus, DayStatusSource,
+    MarketDayStatus, MarketSessionKind, RollConvention, SecurityDayContext, SecurityHalt,
+    SecurityHaltType, SecurityIdKind, SimpleDate,
+};
 pub use compiler::{
     CompiledSqlPlan, CompiledTableProvenance, CteSpec, ExtractedSqlRefs, SqlCompileContext,
     SqlQuerySpec, compile_sql_query, extract_sql_refs, parse_single_statement,
@@ -38,9 +47,19 @@ pub use lineage::{
     ModelColumnLineage, analyze_column_impact, extract_dag_column_lineage,
     extract_spec_column_lineage, extract_sql_column_lineage,
 };
+pub use maintenance::{
+    CompiledGdprErasurePlan, CompiledMaintenancePlan, GdprErasureStrategy, MIN_SAFE_VACUUM_HOURS,
+    MaintenanceSpec, compile_gdpr_erasure_plan, compile_maintenance_plan,
+};
 pub use model::{
     ModelDef, SqlCheckSeverity, SqlCheckSpec, ValidatedModelDag, compile_bitemporal_invariants_sql,
     compile_fused_dq_sql,
+};
+pub use orchestrate::{
+    ArrivalProcessingMode, AssetKind, AssetSpec, DependencyExpr, DqExecutionMode, EagerSubsetStage,
+    ExpectedArrivalSpec, LateCarryForwardReconcile, LateDataPolicy, ModelUnitTestSpec,
+    OobCompensationStrategy, PartitionKey, PartitionMapping, PartitionScheme, RestatementPolicy,
+    StreamPipelineSpec, StreamWindowSpec, TriggerSpec, ValidatedAssetGraph, validate_asset_graph,
 };
 pub use rel::{RelAgg, RelAsOfJoin, RelBinOp, RelExpr, RelOrder, RelPlan, RelSource};
 pub use temporal::{
@@ -1092,5 +1111,232 @@ credential_ref = \"vault://secret/dxp/snowflake\"
         assert!(gdpr.delete_sql.contains("DELETE FROM"));
         assert!(gdpr.physical_purge_sql.contains("VACUUM"));
         assert!(gdpr.verify_zero_rows_sql.contains("remaining_rows"));
+    }
+
+    #[test]
+    fn day2_asset_graph_eager_staging_oob_guardrails_and_maintenance_compile() {
+        let trades = AssetSpec {
+            asset_id: "bronze.trades".to_owned(),
+            kind: AssetKind::ExternalSource,
+            partition_scheme: PartitionScheme::TradingDaily {
+                calendar: "nyse-trading".to_owned(),
+            },
+            triggers: vec![TriggerSpec::FileArrival {
+                uri_pattern: "s3://dxp-raw/trades/{{partition}}/*.parquet".to_owned(),
+                completion: "success_marker_or_quiet".to_owned(),
+                quiet_period_secs: 30,
+                min_bytes: 1024,
+            }],
+            deps: None,
+            expect: Some(ExpectedArrivalSpec {
+                calendar: "nyse-trading".to_owned(),
+                timezone: "America/New_York".to_owned(),
+                warn_by_local: "18:00".to_owned(),
+                error_by_local: "18:30".to_owned(),
+                min_row_count: Some(1),
+                min_volume_ratio_of_median: Some(0.5),
+                on_late: LateDataPolicy::AlertAndWait,
+            }),
+            dq_mode: DqExecutionMode::InBandBlocking,
+            dq_checks: vec![],
+            on_upstream_restatement: RestatementPolicy::AutoReRun,
+            concurrency_pool: "warehouse_heavy".to_owned(),
+            priority: 100,
+            classification: "internal".to_owned(),
+            owner: "equities-de".to_owned(),
+            wap_engine: Some("iceberg".to_owned()),
+            maintenance: None,
+            model: None,
+        };
+
+        let sec_master = AssetSpec {
+            asset_id: "bronze.security_master".to_owned(),
+            kind: AssetKind::ExternalSource,
+            partition_scheme: PartitionScheme::TradingDaily {
+                calendar: "nyse-trading".to_owned(),
+            },
+            triggers: vec![TriggerSpec::TableCommit {
+                table: "dxp.bronze.security_master".to_owned(),
+                catalog: "dxp".to_owned(),
+            }],
+            deps: None,
+            expect: Some(ExpectedArrivalSpec {
+                calendar: "nyse-trading".to_owned(),
+                timezone: "America/New_York".to_owned(),
+                warn_by_local: "19:30".to_owned(),
+                error_by_local: "20:00".to_owned(),
+                min_row_count: Some(1),
+                min_volume_ratio_of_median: None,
+                on_late: LateDataPolicy::CarryForwardPriorPartition {
+                    max_lag_days: 3,
+                    emit_warning_incident: true,
+                    reconcile_on_late_arrival: LateCarryForwardReconcile::DeltaDiffAndCompensate {
+                        join_key_cols: vec!["cusip".to_owned()],
+                        require_hitl_for_gold: true,
+                    },
+                },
+            }),
+            dq_mode: DqExecutionMode::InBandBlocking,
+            dq_checks: vec![],
+            on_upstream_restatement: RestatementPolicy::AutoReRun,
+            concurrency_pool: "default".to_owned(),
+            priority: 100,
+            classification: "internal".to_owned(),
+            owner: "ref-data".to_owned(),
+            wap_engine: Some("iceberg".to_owned()),
+            maintenance: None,
+            model: None,
+        };
+
+        // Silver Trades: Eager-stages 60m Trades at 18:00, waits only for 5m SecMaster at 19:30 for RI check!
+        let silver_trades = AssetSpec {
+            asset_id: "silver.trades_validated".to_owned(),
+            kind: AssetKind::SqlModel,
+            partition_scheme: PartitionScheme::TradingDaily {
+                calendar: "nyse-trading".to_owned(),
+            },
+            triggers: vec![],
+            deps: Some(DependencyExpr::AllOf {
+                deps: vec![
+                    DependencyExpr::Ready {
+                        source_id: "bronze.trades".to_owned(),
+                        mapping: PartitionMapping::Identity,
+                        require_dq_pass: true,
+                        on_arrival: ArrivalProcessingMode::EagerStageOnArrival {
+                            stage_flow_id: "stage_trades_60m".to_owned(),
+                            stage_alias: "trades_staged".to_owned(),
+                        },
+                    },
+                    DependencyExpr::Ready {
+                        source_id: "bronze.security_master".to_owned(),
+                        mapping: PartitionMapping::Identity,
+                        require_dq_pass: true,
+                        on_arrival: ArrivalProcessingMode::WaitForFullBarrier,
+                    },
+                ],
+                eager_subsets: vec![],
+            }),
+            expect: None,
+            dq_mode: DqExecutionMode::OutOfBandOptimistic {
+                max_allowed_subscribers: 2,
+                compensation: OobCompensationStrategy::BitemporalRetractAndNotify,
+            },
+            dq_checks: vec![],
+            on_upstream_restatement: RestatementPolicy::AutoReRun,
+            concurrency_pool: "warehouse_heavy".to_owned(),
+            priority: 100,
+            classification: "internal".to_owned(),
+            owner: "equities-de".to_owned(),
+            wap_engine: Some("iceberg".to_owned()),
+            maintenance: None,
+            model: None,
+        };
+
+        let graph = validate_asset_graph(
+            "equities_eod",
+            vec![trades.clone(), sec_master.clone(), silver_trades.clone()],
+        )
+        .expect("valid asset graph");
+        assert_eq!(graph.topo_order.len(), 3);
+        assert_eq!(graph.subscriber_counts["bronze.trades"], 1);
+        assert_eq!(graph.subscriber_counts["silver.trades_validated"], 0);
+
+        let dep = silver_trades.deps.as_ref().unwrap();
+        let arrived_trades = BTreeMap::from([("bronze.trades".to_owned(), 1_u64)]);
+        assert!(!dep.is_satisfied(&arrived_trades));
+        assert!(matches!(
+            dep.arrival_mode_for("bronze.trades"),
+            Some(ArrivalProcessingMode::EagerStageOnArrival { .. })
+        ));
+        let arrived_both = BTreeMap::from([
+            ("bronze.trades".to_owned(), 1_u64),
+            ("bronze.security_master".to_owned(), 2_u64),
+        ]);
+        assert!(dep.is_satisfied(&arrived_both));
+
+        // Guardrail 1: OutOfBandOptimistic rejected when classification is Regulatory!
+        let mut reg_silver = silver_trades.clone();
+        reg_silver.classification = "regulatory".to_owned();
+        let err = validate_asset_graph(
+            "reg_bad",
+            vec![trades.clone(), sec_master.clone(), reg_silver],
+        )
+        .expect_err("regulatory OOB must fail compile-time guardrail");
+        assert!(err.to_string().contains("OutOfBandOptimistic"));
+
+        // Guardrail 2: OutOfBandOptimistic rejected when subscriber count exceeds cap (max=2, actual=3)!
+        let mut subs = vec![trades.clone(), sec_master.clone(), silver_trades.clone()];
+        for idx in 0..3 {
+            subs.push(AssetSpec {
+                asset_id: format!("gold.consumer_{idx}"),
+                kind: AssetKind::SqlModel,
+                partition_scheme: PartitionScheme::Global,
+                triggers: vec![],
+                deps: Some(DependencyExpr::Ready {
+                    source_id: "silver.trades_validated".to_owned(),
+                    mapping: PartitionMapping::Identity,
+                    require_dq_pass: true,
+                    on_arrival: ArrivalProcessingMode::WaitForFullBarrier,
+                }),
+                expect: None,
+                dq_mode: DqExecutionMode::InBandBlocking,
+                dq_checks: vec![],
+                on_upstream_restatement: RestatementPolicy::RequireHitlApproval,
+                concurrency_pool: "default".to_owned(),
+                priority: 50,
+                classification: "internal".to_owned(),
+                owner: "bi".to_owned(),
+                wap_engine: None,
+                maintenance: None,
+                model: None,
+            });
+        }
+        let err = validate_asset_graph("too_many_subs", subs)
+            .expect_err("OOB subscriber cap must reject");
+        assert!(err.to_string().contains("exceeding OutOfBandOptimistic cap"));
+
+        // Maintenance >= 72h floor + CryptoShred GDPR plan
+        let bad_maint = MaintenanceSpec {
+            target_table: "dxp.gold.fct_trades".to_owned(),
+            engine: MaintenanceEngine::Iceberg,
+            schedule_cron: "0 3 * * 0".to_owned(),
+            zorder_by: vec!["trade_date".to_owned(), "cusip".to_owned()],
+            target_file_size_mb: 256,
+            expire_snapshots_older_than_days: 30,
+            retain_min_snapshots: 10,
+            vacuum_retain_hours: 24,
+            partition_retention_days: None,
+            gdpr: None,
+        };
+        assert!(compile_maintenance_plan(&bad_maint).is_err());
+
+        let mut good_maint = bad_maint;
+        good_maint.vacuum_retain_hours = 168;
+        let compiled_maint = compile_maintenance_plan(&good_maint).expect("maintenance plan");
+        assert!(compiled_maint.compact_sql.contains("zorder(trade_date, cusip)"));
+        assert!(compiled_maint.vacuum_sql.contains("168 hours"));
+
+        let shred = compile_gdpr_erasure_plan(
+            "dxp.silver.clients",
+            &GdprErasureStrategy::CryptoShred {
+                subject_key: "client_id".to_owned(),
+                kms_prefix: "vault://transit/dxp/clients".to_owned(),
+                pii_columns: vec!["email".to_owned(), "tax_id".to_owned()],
+            },
+            "CL-42",
+            MaintenanceEngine::Iceberg,
+            SqlDialect::DataFusion,
+        )
+        .expect("crypto shred");
+        assert!(shred.preserves_bitemporal_audit_history);
+        assert_eq!(
+            shred.kms_key_to_destroy.as_deref(),
+            Some("vault://transit/dxp/clients/CL-42")
+        );
+        assert_eq!(shred.compliance_receipt_sha256.len(), 64);
+
+        // Zero-secret profile guard rejects plaintext passwords
+        let bad_prof = "[envs.prod]\ndialect = \"snowflake\"\ncredential_ref = \"hunter2\"\n";
+        assert!(parse_profiles_toml(bad_prof).is_err());
     }
 }
