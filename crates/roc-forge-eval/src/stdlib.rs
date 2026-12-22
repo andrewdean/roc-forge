@@ -64,6 +64,11 @@ pub fn call_std_module(
         "Grpc" => crate::service_dsl::call_grpc(func, args),
         "Flight" => crate::service_dsl::call_flight(func, args),
         "Call" => crate::service_dsl::call_outbound_builder(func, args),
+        "Gen" => crate::datagen_dsl::call_gen(eval, func, args),
+        "Corpus" => crate::datagen_dsl::call_corpus(func, args),
+        "Guard" => crate::datagen_dsl::call_guard(func, args),
+        "SynthTable" => crate::datagen_dsl::call_synth_table(eval, func, args),
+        "Rng" => crate::datagen_dsl::call_rng(func, args),
         "Bool" => call_bool(func, args),
         _ => Err(ScriptError::UndefinedSymbol {
             name: format!("{module}.{func}"),
@@ -261,6 +266,33 @@ fn call_str(eval: &mut Evaluator<'_>, func: &str, args: &[Val]) -> Result<Val, S
             let replaced = s.replacen(from, to, 1);
             eval.charge_bytes(replaced.len())?;
             Ok(Val::str(replaced))
+        }
+        "chars" | "graphemes" => {
+            expect_arity("Str.chars", args, 1)?;
+            let s = args[0].as_str("Str.chars")?;
+            let items: Vec<Val> = s.chars().map(|c| Val::str(c.to_string())).collect();
+            eval.charge_bytes(items.len() * 8)?;
+            Ok(Val::list(items))
+        }
+        "to_bytes" | "bytes" => {
+            expect_arity("Str.to_bytes", args, 1)?;
+            let s = args[0].as_str("Str.to_bytes")?;
+            let items: Vec<Val> = s.bytes().map(|b| Val::I64(i64::from(b))).collect();
+            eval.charge_bytes(items.len() * 8)?;
+            Ok(Val::list(items))
+        }
+        "slice" => {
+            expect_arity("Str.slice", args, 3)?;
+            let s = args[0].as_str("Str.slice")?;
+            let start = usize::try_from(args[1].as_i64("Str.slice start")?.max(0)).unwrap_or(0);
+            let end = usize::try_from(args[2].as_i64("Str.slice end")?.max(0)).unwrap_or(0);
+            let sliced: String = s
+                .chars()
+                .skip(start)
+                .take(end.saturating_sub(start))
+                .collect();
+            eval.charge_bytes(sliced.len())?;
+            Ok(Val::str(sliced))
         }
         "to_i64" => {
             expect_arity("Str.to_i64", args, 1)?;

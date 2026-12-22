@@ -14,6 +14,7 @@ pub mod aggregate;
 pub mod calendar_udtf;
 pub mod scalar;
 pub mod sql_runner;
+pub mod synth_udtf;
 pub mod table;
 pub mod types;
 pub mod window;
@@ -98,6 +99,12 @@ pub use sql_runner::{
     ModelDagExecutionReport, SqlExecutionOutput, apply_and_register_bitemporal_writes,
     batches_to_bounded_json, execute_model_dag_in_datafusion, execute_sql_plan,
     register_and_verify_bitemporal_table, run_sql_unit_test_in_datafusion,
+};
+pub use synth_udtf::{
+    DEFAULT_MAX_SYNTH_ROWS, DEFAULT_SYNTH_BATCH_SIZE, SYNTH_SQL_FUNCTION_NAMES,
+    SynthCorporaUdtf, SynthRegistrySnapshot, SynthTableProvider, SynthTableUdtf, SynthValuesUdtf,
+    VersionedSynthRegistry, preview_value_gen, register_synth_functions, synth_type_to_arrow,
+    table_spec_to_arrow_schema,
 };
 pub use table::RocTableFunction;
 pub use types::{

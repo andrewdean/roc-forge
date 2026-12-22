@@ -4,6 +4,7 @@
 //! capability-scoped host function dispatch.
 
 pub mod connector_dsl;
+pub mod datagen_dsl;
 pub mod rights_unstructured_dsl;
 pub mod env;
 pub mod eval;

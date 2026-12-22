@@ -8,11 +8,13 @@ description = "Safe (#![forbid(unsafe_code)]), wasm32-compatible embedded Roc 0.
 
 [dependencies]
 regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+roc-forge-datagen = { path = "../roc-forge-datagen" }
 roc-forge-hir = { path = "../roc-forge-hir" }
 roc-forge-script = { path = "../roc-forge-script" }
 roc-forge-sql = { path = "../roc-forge-sql" }
 roc-forge-syntax = { path = "../roc-forge-syntax" }
 roc-forge-types = { path = "../roc-forge-types" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [lints]

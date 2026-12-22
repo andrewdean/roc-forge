@@ -11,6 +11,7 @@ members = [
     "crates/roc-forge-eval",
     "crates/roc-forge-wasm",
     "crates/roc-forge-sql",
+    "crates/roc-forge-datagen",
     "crates/roc-forge-datafusion",
     "crates/roc-forge-serve",
     "crates/roc-forge-lsp-core",
@@ -21,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"

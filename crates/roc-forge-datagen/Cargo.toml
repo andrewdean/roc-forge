@@ -1,0 +1,17 @@
+[package]
+name = "roc-forge-datagen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Deterministic, counter-based Philox/SplitMix64 synthetic test data generator IR, curated Asset Manager static corpora, constructive pattern/check-digit engine, and bounded validation guards for Roc 0.1.0 & Apache DataFusion"
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+roc-forge-sql = { path = "../roc-forge-sql" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[lints]
+workspace = true

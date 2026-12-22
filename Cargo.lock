@@ -7840,7 +7840,10 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
  "arrow-schema 60.2.0",
+ "async-trait",
  "datafusion 56.0.0",
+ "futures",
+ "roc-forge-datagen",
  "roc-forge-eval",
  "roc-forge-hir",
  "roc-forge-script",
@@ -7853,15 +7856,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "roc-forge-datagen"
+version = "0.7.0"
+dependencies = [
+ "regex",
+ "roc-forge-sql",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "roc-forge-eval"
 version = "0.7.0"
 dependencies = [
  "regex",
+ "roc-forge-datagen",
  "roc-forge-hir",
  "roc-forge-script",
  "roc-forge-sql",
  "roc-forge-syntax",
  "roc-forge-types",
+ "serde",
  "serde_json",
 ]
 

@@ -9,13 +9,13 @@ use crate::error::ScriptError;
 
 /// Pure standard library modules that never perform ambient I/O and are always permitted.
 pub const BUILTIN_PURE_MODULES: &[&str] = &[
-    "Asset", "Attr", "Bool", "Calendar", "Call", "Cdc", "Connect", "ContractVerify", "Datastar",
-    "DataVault", "Deps", "Dict", "DqMode", "DqSql", "Expect", "F64", "Flight", "Flow", "Grpc",
-    "Html", "I64", "Incremental", "Intl", "Json", "Kimball", "LatePolicy", "List", "Maintain",
-    "Maintenance", "Math", "Medallion", "Model", "Num", "Partition", "Projection", "Regex", "Rel",
-    "Response",
-    "Result", "Rights", "Scd", "Semantic", "Set", "Sql", "Sse", "Str", "Stream", "Temporal",
-    "Trigger", "Try", "U64", "U8", "Unstructured", "Ws",
+    "Asset", "Attr", "Bool", "Calendar", "Call", "Cdc", "Connect", "ContractVerify", "Corpus",
+    "Datastar", "DataVault", "Deps", "Dict", "DqMode", "DqSql", "Expect", "F64", "Flight", "Flow",
+    "Gen", "Grpc", "Guard", "Html", "I64", "Incremental", "Intl", "Json", "Kimball", "LatePolicy",
+    "List", "Maintain", "Maintenance", "Math", "Medallion", "Model", "Num", "Partition",
+    "Projection", "Regex", "Rel", "Response", "Result", "Rights", "Rng", "Scd", "Semantic", "Set",
+    "Sql", "Sse", "Str", "Stream", "SynthTable", "Temporal", "Trigger", "Try", "U64", "U8",
+    "Unstructured", "Ws",
 ];
 
 /// Governance classification tier for a Roc script.

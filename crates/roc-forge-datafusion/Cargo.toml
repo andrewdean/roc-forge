@@ -10,7 +10,10 @@ description = "Apache Arrow 60 & DataFusion 56 UDF (Scalar, Monoidal UDAF, Windo
 arrow-array = "60"
 arrow-buffer = "60"
 arrow-schema = "60"
+async-trait = "0.1"
 datafusion = { version = "56", default-features = false, features = ["sql", "nested_expressions", "unicode_expressions"] }
+futures = "0.3"
+roc-forge-datagen = { path = "../roc-forge-datagen" }
 roc-forge-eval = { path = "../roc-forge-eval" }
 roc-forge-hir = { path = "../roc-forge-hir" }
 roc-forge-script = { path = "../roc-forge-script" }
