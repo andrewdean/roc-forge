@@ -224,8 +224,13 @@ impl<'a> Emitter<'a> {
                 String::new()
             };
 
+            let async_kw = if expr_contains_js_await(&body.node) {
+                "async "
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "{pad}{export_kw}function {js_name}{generics}({}){ret_ann} {{\n",
+                "{pad}{export_kw}{async_kw}function {js_name}{generics}({}){ret_ann} {{\n",
                 param_strs.join(", ")
             ));
             for stmt in prelude {
@@ -698,18 +703,27 @@ impl<'a> Emitter<'a> {
                         body.node,
                         Expr::Block(_) | Expr::Match { .. } | Expr::If { .. }
                     );
+                let async_kw = if expr_contains_js_await(&body.node) {
+                    "async "
+                } else {
+                    ""
+                };
                 if needs_block {
                     let mut buf = String::new();
                     for stmt in prelude {
                         buf.push_str(&format!("{}{stmt}\n", "  ".repeat(indent + 1)));
                     }
                     self.emit_return_expr(body, &lambda_locals, indent + 1, &mut buf);
-                    format!("({}) => {{\n{buf}{}}}", p_strs.join(", "), "  ".repeat(indent))
+                    format!(
+                        "{async_kw}({}) => {{\n{buf}{}}}",
+                        p_strs.join(", "),
+                        "  ".repeat(indent)
+                    )
                 } else {
                     let mut b_pre = Vec::new();
                     let body_js = self.emit_expr(body, &lambda_locals, &mut b_pre, indent);
                     if b_pre.is_empty() {
-                        format!("({}) => ({body_js})", p_strs.join(", "))
+                        format!("{async_kw}({}) => ({body_js})", p_strs.join(", "))
                     } else {
                         let pad = "  ".repeat(indent + 1);
                         let stmts = b_pre.into_iter().fold(String::new(), |mut acc, s| {
@@ -719,7 +733,7 @@ impl<'a> Emitter<'a> {
                             acc
                         });
                         format!(
-                            "({}) => {{\n{stmts}{pad}return {body_js};\n{}}}",
+                            "{async_kw}({}) => {{\n{stmts}{pad}return {body_js};\n{}}}",
                             p_strs.join(", "),
                             "  ".repeat(indent)
                         )
@@ -947,6 +961,13 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 };
+            }
+            Expr::Qualified { path, member }
+                if path.as_slice() == ["Js"]
+                    && matches!(member.as_str(), "await!" | "await")
+                    && rendered_args.len() == 1 =>
+            {
+                return format!("(await {})", rendered_args[0]);
             }
             Expr::Qualified { path, member }
                 if path.as_slice() == ["Box"]
@@ -1488,6 +1509,9 @@ fn resolve_builtin_module_fn(path: &[String], member: &str, int64: Int64Mode) ->
         // Json / JsJson helpers (`JsJson` avoids Roc 0.1.0's reserved `Json` builtin name)
         (["Json" | "JsJson"], "parse") => Some("_roc.jsonParse"),
         (["Json" | "JsJson"], "stringify") => Some("_roc.jsonStringify"),
+        (["Json" | "JsJson"], "str_at") => Some("_roc.jsonStrAt"),
+        (["Json" | "JsJson"], "bool_at") => Some("_roc.jsonBoolAt"),
+        (["Json" | "JsJson"], "array_at") => Some("_roc.jsonArrayAt"),
         (["Json" | "JsJson"], "get_str") => Some("_roc.jsonGetStr"),
         (["Json" | "JsJson"], "get_f64") => Some("_roc.jsonGetF64"),
         (["Json" | "JsJson"], "get_u64") => Some("_roc.jsonGetU64"),
@@ -1735,7 +1759,7 @@ fn bind_match_pattern_types(
                     bind_pattern_types(a, err, locals);
                 }
             }
-            Ty::TagUnion(variants) => {
+            Ty::TagUnion(variants) | Ty::OpenTagUnion(variants) => {
                 if let Some((_, payload)) = variants.iter().find(|(v, _)| v == name) {
                     for (a, t) in args.iter().zip(payload.iter()) {
                         bind_pattern_types(a, t, locals);
@@ -1803,16 +1827,99 @@ fn escape_template_chunk(s: &str) -> String {
     out
 }
 
+/// Returns true when an expression contains a `Js.await!` / `Js.await` call outside nested lambdas.
+fn expr_contains_js_await(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { callee, args } => {
+            if let Expr::Qualified { path, member } = &callee.node
+                && path.as_slice() == ["Js"]
+                && matches!(member.as_str(), "await!" | "await")
+            {
+                return true;
+            }
+            expr_contains_js_await(&callee.node)
+                || args.iter().any(|a| expr_contains_js_await(&a.node))
+        }
+        Expr::Block(block) => {
+            block.stmts.iter().any(|s| match &s.node {
+                Stmt::Let { value, .. }
+                | Stmt::VarDecl { value, .. }
+                | Stmt::VarAssign { value, .. }
+                | Stmt::Return(value)
+                | Stmt::Expr(value) => expr_contains_js_await(&value.node),
+                Stmt::For { iter, body, .. } => {
+                    expr_contains_js_await(&iter.node)
+                        || expr_contains_js_await(&Expr::Block(body.clone()))
+                }
+                Stmt::While { cond, body } => {
+                    expr_contains_js_await(&cond.node)
+                        || expr_contains_js_await(&Expr::Block(body.clone()))
+                }
+                Stmt::Break => false,
+            }) || block
+                .tail
+                .as_ref()
+                .is_some_and(|t| expr_contains_js_await(&t.node))
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains_js_await(&cond.node)
+                || expr_contains_js_await(&then_branch.node)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_contains_js_await(&e.node))
+        }
+        Expr::Match { scrutinee, arms } => {
+            expr_contains_js_await(&scrutinee.node)
+                || arms
+                    .iter()
+                    .any(|arm| expr_contains_js_await(&arm.body.node))
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_contains_js_await(&lhs.node) || expr_contains_js_await(&rhs.node)
+        }
+        Expr::Unary { expr: inner, .. }
+        | Expr::Try(inner)
+        | Expr::FieldAccess { target: inner, .. }
+        | Expr::TupleIndex { target: inner, .. }
+        | Expr::NominalWrap { inner, .. } => expr_contains_js_await(&inner.node),
+        Expr::MethodCall { receiver, args, .. } => {
+            expr_contains_js_await(&receiver.node)
+                || args.iter().any(|a| expr_contains_js_await(&a.node))
+        }
+        Expr::List(items) | Expr::Tuple(items) => {
+            items.iter().any(|e| expr_contains_js_await(&e.node))
+        }
+        Expr::Record { spread, fields } => {
+            spread
+                .as_ref()
+                .is_some_and(|s| expr_contains_js_await(&s.node))
+                || fields
+                    .iter()
+                    .any(|f| expr_contains_js_await(&f.value.node))
+        }
+        _ => false,
+    }
+}
+
 pub fn safe_js_ident(name: &str) -> String {
-    match name {
+    let mangled = if name.contains('!') {
+        name.replace('!', "_bang")
+    } else {
+        name.to_string()
+    };
+    match mangled.as_str() {
         "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default"
         | "delete" | "do" | "else" | "enum" | "export" | "extends" | "false" | "finally"
         | "for" | "function" | "if" | "import" | "in" | "instanceof" | "let" | "new" | "null"
         | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof"
         | "var" | "void" | "while" | "with" | "yield" | "await" | "static" | "implements"
         | "interface" | "package" | "private" | "protected" | "public" => {
-            format!("r_{name}")
+            format!("r_{mangled}")
         }
-        _ => name.to_string(),
+        _ => mangled,
     }
 }

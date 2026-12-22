@@ -387,6 +387,26 @@ export function jsonParse(raw) {
   }
 }
 export function jsonStringify(val) { return JSON.stringify(val); }
+function _jsonObj(rawOrObj) {
+  if (typeof rawOrObj === "string") {
+    try { return JSON.parse(rawOrObj); } catch { return null; }
+  }
+  return rawOrObj && typeof rawOrObj === "object" ? rawOrObj : null;
+}
+export function jsonStrAt(rawOrObj, key) {
+  const obj = _jsonObj(rawOrObj);
+  if (!obj || !(key in obj) || obj[key] == null) return "";
+  const v = obj[key];
+  return typeof v === "string" ? v : JSON.stringify(v);
+}
+export function jsonBoolAt(rawOrObj, key) {
+  const obj = _jsonObj(rawOrObj);
+  return Boolean(obj && obj[key]);
+}
+export function jsonArrayAt(rawOrObj, key) {
+  const obj = _jsonObj(rawOrObj);
+  return obj && Array.isArray(obj[key]) ? obj[key] : [];
+}
 export function jsonGetStr(obj, key) {
   return obj != null && typeof obj === "object" && typeof obj[key] === "string"
     ? ok(obj[key])
@@ -554,11 +574,27 @@ export const attr = Object.freeze({
   }),
   onInput: (toMsg) => ({
     tag: "Event",
-    val: { name: "input", key: "", prevent_default: false, handler: (ev) => toMsg(jsEventTargetValue(ev)) },
+    val: {
+      name: "input",
+      key: "",
+      prevent_default: false,
+      handler: (ev) => {
+        const v = jsEventTargetValue(ev);
+        return typeof toMsg === "function" ? toMsg(v) : { tag: toMsg.tag, val: v };
+      },
+    },
   }),
   onChange: (toMsg) => ({
     tag: "Event",
-    val: { name: "change", key: "", prevent_default: false, handler: (ev) => toMsg(jsEventTargetValue(ev)) },
+    val: {
+      name: "change",
+      key: "",
+      prevent_default: false,
+      handler: (ev) => {
+        const v = jsEventTargetValue(ev);
+        return typeof toMsg === "function" ? toMsg(v) : { tag: toMsg.tag, val: v };
+      },
+    },
   }),
   onFocus: (msg) => ({
     tag: "Event",
@@ -605,10 +641,15 @@ export const html = Object.freeze({
   a: elCtor("a"),
   button: elCtor("button"),
   input: elCtor("input"),
+  textarea: elCtor("textarea"),
   label: elCtor("label"),
   select: elCtor("select"),
   option: elCtor("option"),
   form: elCtor("form"),
+  details: elCtor("details"),
+  summary: elCtor("summary"),
+  hr: elCtor("hr"),
+  br: elCtor("br"),
   ul: elCtor("ul"),
   ol: elCtor("ol"),
   li: elCtor("li"),
@@ -651,4 +692,8 @@ export const ui = Object.freeze({
   debounce: (id, ms, msg) => ({ tag: "Debounce", val: { id: String(id), ms, msg } }),
   delay: (id, ms, msg) => ({ tag: "Delay", val: { id: String(id), ms, msg } }),
   effect: (fn) => ({ tag: "Effect", val: fn }),
+  postVscodeMessage: (payloadJson) => ({ tag: "PostVscodeMessage", val: String(payloadJson) }),
+  saveVscodeState: (stateJson) => ({ tag: "SaveVscodeState", val: String(stateJson) }),
+  vscodeMessageSub: (id) => ({ tag: "VscodeMessage", val: { id: String(id) } }),
+  onVscodeMessage: (id) => ({ tag: "VscodeMessage", val: { id: String(id) } }),
 });

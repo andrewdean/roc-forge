@@ -1,0 +1,23 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "profiles.toml",
+  "type": "object",
+  "properties": {
+    "default_env": { "type": "string" },
+    "envs": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "dialect": { "type": "string", "enum": ["datafusion", "databricks", "snowflake", "postgresql"] },
+          "catalog": { "type": "string" },
+          "schema": { "type": "string" },
+          "portal_url": { "type": "string" },
+          "flight_url": { "type": "string" },
+          "zero_copy_clone_from": { "type": "string" },
+          "read_only": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

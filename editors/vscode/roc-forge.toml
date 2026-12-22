@@ -1,0 +1,20 @@
+[emit]
+target = "js"
+int64 = "number"
+dts = false
+sourcemap = false
+
+[component.rf-udf-workbench]
+module = "UdfWorkbench"
+shadow = "open"
+style = "vscode-base"
+
+[component.rf-sql-explorer]
+module = "SqlExplorer"
+shadow = "open"
+style = "vscode-base"
+
+[component.rf-flow-runner]
+module = "FlowRunner"
+shadow = "open"
+style = "vscode-base"

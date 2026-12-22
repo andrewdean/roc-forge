@@ -646,6 +646,8 @@ pub enum Materialization {
         schema: BitemporalSchema,
         wap_enabled: bool,
     },
+    /// Offloaded indexed Parquet Materialized View served by `semantic-flight-svc`.
+    ParquetProjection(Box<crate::projection::ParquetProjectionSpec>),
 }
 
 impl Materialization {
@@ -661,7 +663,8 @@ impl Materialization {
             | Self::Table { .. }
             | Self::Incremental { .. }
             | Self::WapTable { .. }
-            | Self::Bitemporal { .. } => SqlMutationSafety::IdempotentWrite,
+            | Self::Bitemporal { .. }
+            | Self::ParquetProjection(_) => SqlMutationSafety::IdempotentWrite,
         }
     }
 
@@ -674,6 +677,7 @@ impl Materialization {
             | Self::Incremental { target, .. }
             | Self::WapTable { target, .. }
             | Self::Bitemporal { target, .. } => Some(target.as_str()),
+            Self::ParquetProjection(spec) => Some(spec.target_namespace.as_str()),
         }
     }
 }

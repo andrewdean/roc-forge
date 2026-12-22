@@ -4,8 +4,117 @@ use crate::ast::{
     TagVariant, TopLevelItem, TypeAliasDecl, TypeExpr, TypeModuleDecl, UnaryOp,
 };
 use crate::lexer::lex;
-use crate::span::{Span, Spanned, SyntaxError};
+use crate::span::{LineIndex, Span, Spanned, SyntaxError};
 use crate::token::{RawStringPart, Token, TokenKind};
+
+/// Extracted contiguous `#` / `##` documentation comment block preceding a declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocComment {
+    pub span: Span,
+    /// Zero-based line number of the final comment line in the block.
+    pub end_line: u32,
+    pub text: String,
+}
+
+/// Output of error-recovering parsing used by IDE/LSP tooling.
+#[derive(Debug, Clone)]
+pub struct LossyParseResult {
+    pub module: ModuleFile,
+    pub errors: Vec<SyntaxError>,
+    pub doc_comments: Vec<DocComment>,
+    pub line_index: LineIndex,
+}
+
+/// Extracts contiguous `#` / `##` comment blocks from `source` for LSP hover docs.
+#[must_use]
+pub fn extract_doc_comments(source: &str) -> Vec<DocComment> {
+    let mut out = Vec::new();
+    let mut block_start: Option<u32> = None;
+    let mut block_end: u32 = 0;
+    let mut block_end_line: u32 = 0;
+    let mut lines_buf: Vec<String> = Vec::new();
+
+    let mut offset = 0usize;
+    for (line_idx, raw_line) in source.split_inclusive('\n').enumerate() {
+        let trimmed = raw_line.trim_start();
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            let cleaned = after_hash
+                .strip_prefix('#')
+                .unwrap_or(after_hash)
+                .trim_end_matches(['\r', '\n'])
+                .strip_prefix(' ')
+                .unwrap_or_else(|| {
+                    after_hash
+                        .strip_prefix('#')
+                        .unwrap_or(after_hash)
+                        .trim_end_matches(['\r', '\n'])
+                });
+            if block_start.is_none() {
+                block_start = Some(u32::try_from(offset).unwrap_or(u32::MAX));
+            }
+            block_end = u32::try_from(offset + raw_line.len()).unwrap_or(u32::MAX);
+            block_end_line = u32::try_from(line_idx).unwrap_or(u32::MAX);
+            lines_buf.push(cleaned.to_owned());
+        } else if let Some(start) = block_start.take() {
+            out.push(DocComment {
+                span: Span::new(start, block_end),
+                end_line: block_end_line,
+                text: lines_buf.join("\n"),
+            });
+            lines_buf.clear();
+        }
+        offset += raw_line.len();
+    }
+    if let Some(start) = block_start {
+        out.push(DocComment {
+            span: Span::new(start, block_end),
+            end_line: block_end_line,
+            text: lines_buf.join("\n"),
+        });
+    }
+    out
+}
+
+/// Error-recovering Roc 0.1.0 parser returning a best-effort [`ModuleFile`], all collected
+/// [`SyntaxError`]s, extracted [`DocComment`]s, and a UTF-16 [`LineIndex`].
+#[must_use]
+pub fn parse_module_lossy(source: &str) -> LossyParseResult {
+    let line_index = LineIndex::new(source);
+    let doc_comments = extract_doc_comments(source);
+
+    let (tokens, mut errors) = match lex(source) {
+        Ok(toks) => (toks, Vec::new()),
+        Err(lex_err) => {
+            // Recover prefix up to the failing line so earlier declarations remain hoverable.
+            let err_pos = (lex_err.span.start.0 as usize).min(source.len());
+            let prefix_end = source[..err_pos].rfind('\n').unwrap_or(0);
+            let prefix_toks = if prefix_end > 0 {
+                lex(&source[..prefix_end]).unwrap_or_else(|_| {
+                    vec![Token {
+                        kind: TokenKind::Eof,
+                        span: Span::new(0, 0),
+                    }]
+                })
+            } else {
+                vec![Token {
+                    kind: TokenKind::Eof,
+                    span: Span::new(0, 0),
+                }]
+            };
+            (prefix_toks, vec![lex_err])
+        }
+    };
+
+    let mut parser = Parser::new(tokens);
+    let module = parser.parse_module_file_lossy(&mut errors);
+
+    LossyParseResult {
+        module,
+        errors,
+        doc_comments,
+        line_index,
+    }
+}
 
 /// Parse a Roc 0.1.0 source file into a syntax tree.
 pub fn parse_module(source: &str) -> Result<ModuleFile, SyntaxError> {
@@ -127,6 +236,102 @@ impl Parser {
             imports,
             items,
         })
+    }
+
+    fn synchronize_top_level(&mut self) {
+        let mut depth: usize = 0;
+        if !self.is_eof() {
+            self.bump();
+        }
+        while !self.is_eof() {
+            match self.peek_kind() {
+                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => {
+                    depth += 1;
+                    self.bump();
+                }
+                TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    self.bump();
+                }
+                TokenKind::Newline if depth == 0 => {
+                    self.skip_newlines();
+                    break;
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    fn parse_module_file_lossy(&mut self, errors: &mut Vec<SyntaxError>) -> ModuleFile {
+        self.skip_newlines();
+        let header = match self.peek_kind() {
+            TokenKind::KwApp => match self.parse_app_header() {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    errors.push(e);
+                    self.synchronize_top_level();
+                    None
+                }
+            },
+            TokenKind::KwPlatform => match self.parse_platform_header() {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    errors.push(e);
+                    self.synchronize_top_level();
+                    None
+                }
+            },
+            TokenKind::KwModule => match self.parse_module_header() {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    errors.push(e);
+                    self.synchronize_top_level();
+                    None
+                }
+            },
+            _ => None,
+        };
+
+        let mut imports = Vec::new();
+        let mut items = Vec::new();
+        let mut guard = 0usize;
+
+        loop {
+            self.skip_newlines();
+            if self.is_eof() || guard > 10_000 {
+                break;
+            }
+            guard += 1;
+            let before_pos = self.pos;
+            if matches!(self.peek_kind(), TokenKind::KwImport) {
+                match self.parse_import() {
+                    Ok(imp) => imports.push(imp),
+                    Err(e) => {
+                        errors.push(e);
+                        self.synchronize_top_level();
+                    }
+                }
+            } else {
+                match self.parse_top_level_item() {
+                    Ok(item) => items.push(item),
+                    Err(e) => {
+                        errors.push(e);
+                        self.synchronize_top_level();
+                    }
+                }
+            }
+            if self.pos == before_pos {
+                self.bump();
+            }
+        }
+
+        ModuleFile {
+            header,
+            imports,
+            items,
+        }
     }
 
     fn parse_app_header(&mut self) -> Result<FileHeader, SyntaxError> {

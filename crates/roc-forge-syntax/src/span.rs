@@ -149,6 +149,102 @@ impl fmt::Display for SyntaxError {
 
 impl std::error::Error for SyntaxError {}
 
+/// Zero-based UTF-16 LSP position (`line`, `character`), per the Language Server Protocol specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct LspPosition {
+    pub line: u32,
+    pub character: u32,
+}
+
+/// Zero-based UTF-16 LSP range `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LspRange {
+    pub start: LspPosition,
+    pub end: LspPosition,
+}
+
+/// Precomputed line-start table for O(log L) byte-offset <-> UTF-16 LSP position conversion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineIndex {
+    line_starts: Vec<u32>,
+    source_len: u32,
+}
+
+impl LineIndex {
+    /// Builds a `LineIndex` from source text in a single linear pass.
+    #[must_use]
+    pub fn new(source: &str) -> Self {
+        let mut line_starts = vec![0u32];
+        for (idx, b) in source.bytes().enumerate() {
+            if b == b'\n'
+                && let Ok(next) = u32::try_from(idx + 1)
+            {
+                line_starts.push(next);
+            }
+        }
+        Self {
+            line_starts,
+            source_len: u32::try_from(source.len()).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Number of lines in the indexed document.
+    #[must_use]
+    pub fn line_count(&self) -> usize {
+        self.line_starts.len()
+    }
+
+    /// Converts a byte offset into a zero-based UTF-16 [`LspPosition`].
+    #[must_use]
+    pub fn position(&self, source: &str, byte_pos: BytePos) -> LspPosition {
+        let clamped = byte_pos.0.min(self.source_len);
+        let line_idx = self
+            .line_starts
+            .partition_point(|&start| start <= clamped)
+            .saturating_sub(1);
+        let line_start = self.line_starts[line_idx] as usize;
+        let end = (clamped as usize).min(source.len());
+        let slice = source.get(line_start..end).unwrap_or("");
+        let utf16_col = slice.encode_utf16().count();
+        LspPosition {
+            line: u32::try_from(line_idx).unwrap_or(u32::MAX),
+            character: u32::try_from(utf16_col).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Converts a half-open byte [`Span`] into a UTF-16 [`LspRange`].
+    #[must_use]
+    pub fn range(&self, source: &str, span: Span) -> LspRange {
+        LspRange {
+            start: self.position(source, span.start),
+            end: self.position(source, span.end),
+        }
+    }
+
+    /// Converts a zero-based UTF-16 [`LspPosition`] back into a [`BytePos`].
+    #[must_use]
+    pub fn byte_pos(&self, source: &str, pos: LspPosition) -> BytePos {
+        let line_idx = (pos.line as usize).min(self.line_starts.len().saturating_sub(1));
+        let line_start = self.line_starts[line_idx] as usize;
+        let line_end = self
+            .line_starts
+            .get(line_idx + 1)
+            .map_or(source.len(), |&s| (s as usize).min(source.len()));
+        let line_slice = source.get(line_start..line_end).unwrap_or("");
+
+        let mut utf16_seen = 0u32;
+        let mut byte_offset = line_start;
+        for ch in line_slice.chars() {
+            if utf16_seen >= pos.character || ch == '\n' || ch == '\r' {
+                break;
+            }
+            utf16_seen += u32::try_from(ch.len_utf16()).unwrap_or(1);
+            byte_offset += ch.len_utf8();
+        }
+        BytePos(u32::try_from(byte_offset).unwrap_or(u32::MAX))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

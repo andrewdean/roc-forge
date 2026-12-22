@@ -129,6 +129,13 @@ impl<'a> Evaluator<'a> {
         self
     }
 
+    /// Configures project settings (such as `HtmlEmitConfig` key attributes & hypermedia prefix).
+    #[must_use]
+    pub fn with_project_config(mut self, config: ProjectConfig) -> Self {
+        self.project_config = config;
+        self
+    }
+
     /// Returns total fuel steps consumed so far.
     pub const fn steps_consumed(&self) -> u64 {
         self.steps
@@ -181,6 +188,15 @@ impl<'a> Evaluator<'a> {
             env.define(std_mod, Val::StdModule(Arc::from(std_mod)));
         }
 
+        // 1b. Seed capability-permitted host modules already registered in `self.host`.
+        // Fail-closed: under `CapabilityProfile::Pure`, `permits_host_module` is false for all
+        // non-pure modules, so zero host capabilities leak into pure scripts.
+        for host_mod in self.host.module_names() {
+            if !BUILTIN_PURE_MODULES.contains(&host_mod) && profile.permits_host_module(host_mod) {
+                env.define(host_mod, Val::HostModule(Arc::from(host_mod)));
+            }
+        }
+
         // 2. Wire resolved imports (host capability modules, stdlib, or sibling Roc modules).
         for imp in &module.imports {
             match imp {
@@ -214,13 +230,24 @@ impl<'a> Evaluator<'a> {
                             .authorize(profile.clone())?;
                         let dep_env = self.load_module(&dep_pipe)?;
                         let mut dep_map = dep_env.root_bindings();
-                        // Roc 0.1.0 type-module files (`Foo :: [].{ ... }`) bind methods under
-                        // `Val::TypeNs { type_name: alias, methods }` — flatten them into the
-                        // imported module namespace so `Foo.fn_name(...)` resolves cleanly.
-                        if let Some(Val::TypeNs { methods, .. }) = dep_map.get(alias).cloned() {
-                            for (k, v) in methods.as_ref() {
-                                dep_map.entry(k.clone()).or_insert_with(|| v.clone());
-                            }
+                        // Roc 0.1.0 type-module files (`Foo :: [].{ ... }` or `Spec := ... .{ ... }`)
+                        // bind associated methods under `Val::TypeNs { methods }` — flatten them into
+                        // the imported module namespace so `Module.fn_name(...)` resolves cleanly.
+                        let type_ns_methods: Vec<(String, Val)> = dep_map
+                            .values()
+                            .filter_map(|v| match v {
+                                Val::TypeNs { methods, .. } => Some(
+                                    methods
+                                        .iter()
+                                        .map(|(k, mv)| (k.clone(), mv.clone()))
+                                        .collect::<Vec<_>>(),
+                                ),
+                                _ => None,
+                            })
+                            .flatten()
+                            .collect();
+                        for (k, v) in type_ns_methods {
+                            dep_map.entry(k).or_insert(v);
                         }
                         let dep_bindings = Arc::new(dep_map);
                         env.define(
@@ -275,24 +302,12 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        // 6. Finalize shared `module_globals` with all constants + closures patched in.
+        // 6. Finalize shared `module_globals` with all constants, closures, and type-module
+        // methods patched in so associated methods can call module-level helpers seamlessly.
         let final_globals = Arc::new(globals_map.clone());
         let mut patched_globals = BTreeMap::new();
         for (name, val) in globals_map {
-            let patched = match val {
-                Val::Closure(c) => {
-                    let mut next_env = c.captured.clone();
-                    next_env.module_globals = Some(Arc::clone(&final_globals));
-                    Val::Closure(Arc::new(ClosureVal {
-                        name: c.name.clone(),
-                        params: c.params.clone(),
-                        body: c.body.clone(),
-                        captured: next_env,
-                        module_env: Some(Arc::clone(&final_globals)),
-                    }))
-                }
-                other => other,
-            };
+            let patched = Self::patch_val_module_globals(val, &final_globals);
             patched_globals.insert(name, patched);
         }
         let shared = Arc::new(patched_globals);
@@ -302,6 +317,33 @@ impl<'a> Evaluator<'a> {
         env.module_globals = Some(shared);
 
         Ok(env)
+    }
+
+    fn patch_val_module_globals(val: Val, final_globals: &Arc<BTreeMap<String, Val>>) -> Val {
+        match val {
+            Val::Closure(c) => {
+                let mut next_env = c.captured.clone();
+                next_env.module_globals = Some(Arc::clone(final_globals));
+                Val::Closure(Arc::new(ClosureVal {
+                    name: c.name.clone(),
+                    params: c.params.clone(),
+                    body: c.body.clone(),
+                    captured: next_env,
+                    module_env: Some(Arc::clone(final_globals)),
+                }))
+            }
+            Val::TypeNs { type_name, methods } => {
+                let patched_methods: BTreeMap<String, Val> = methods
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Self::patch_val_module_globals(v.clone(), final_globals)))
+                    .collect();
+                Val::TypeNs {
+                    type_name,
+                    methods: Arc::new(patched_methods),
+                }
+            }
+            other => other,
+        }
     }
 
     fn eval_type_module(&mut self, tm: &HirTypeModule, parent_env: &Env) -> Result<Val, ScriptError> {
@@ -913,7 +955,14 @@ impl<'a> Evaluator<'a> {
 
         match &recv_val {
             Val::StdModule(mod_name) => {
-                Ok(call_std_module(self, mod_name.as_ref(), method, &eval_args)?)
+                match call_std_module(self, mod_name.as_ref(), method, &eval_args) {
+                    Ok(v) => Ok(v),
+                    Err(ScriptError::UndefinedSymbol { .. }) if method.ends_with('!') => {
+                        let mod_str = mod_name.clone();
+                        self.call_host_module(mod_str.as_ref(), method, &eval_args)
+                    }
+                    Err(err) => Err(Flow::Err(err)),
+                }
             }
             Val::HostModule(mod_name) => {
                 let mod_str = mod_name.clone();
@@ -986,7 +1035,13 @@ impl<'a> Evaluator<'a> {
                 return self.call_host_module(mod_str.as_ref(), member, args);
             }
             if BUILTIN_PURE_MODULES.contains(&head) {
-                return Ok(call_std_module(self, head, member, args)?);
+                match call_std_module(self, head, member, args) {
+                    Ok(v) => return Ok(v),
+                    Err(ScriptError::UndefinedSymbol { .. }) if member.ends_with('!') => {
+                        return self.call_host_module(head, member, args);
+                    }
+                    Err(err) => return Err(Flow::Err(err)),
+                }
             }
         }
         let target = Self::resolve_qualified(path, member, env)?;
@@ -1284,6 +1339,17 @@ impl<'a> Evaluator<'a> {
                 })
             }),
             Val::Nominal { inner, .. } => Self::eval_field_access(inner, field),
+            Val::StdModule(mod_name) => match (mod_name.as_ref(), field) {
+                ("Bool", "true") => Ok(Val::Bool(true)),
+                ("Bool", "false") => Ok(Val::Bool(false)),
+                ("Html", "none") => Ok(Val::tag("HtmlFragment", vec![Val::list(Vec::new())])),
+                ("Attr", "none") => Ok(Val::tag("AttrNone", Vec::new())),
+                ("Sse", "noop") => Ok(Val::tag("SseNoop", Vec::new())),
+                ("Ws", "noop") => Ok(Val::tag("WsNoop", Vec::new())),
+                (m, f) => Err(Flow::Err(ScriptError::UndefinedSymbol {
+                    name: format!("{m}.{f}"),
+                })),
+            },
             other => Err(Flow::Err(ScriptError::TypeMismatch {
                 expected: "Record or Module".to_owned(),
                 found: other.type_name().to_owned(),
@@ -1440,6 +1506,88 @@ pub fn eval_expression(
         bindings.values().cloned().collect()
     };
     eval.call_function(&env, "__eval", &args)
+}
+
+/// Outcome of evaluating a Roc Flow/Procedure entrypoint (supporting both plain values and `Flow` DAG builders).
+#[derive(Debug, Clone)]
+pub struct FlowEvalOutcome {
+    pub value: ScriptValue,
+    pub mode: &'static str,
+    pub mermaid: Option<String>,
+    pub steps_consumed: u64,
+    pub approx_bytes_allocated: usize,
+}
+
+/// Evaluates a Roc entrypoint and, when it produces a `Val::Flow`, validates its DAG, renders
+/// Mermaid, and optionally executes `Flow.run(flow, flow_input)` if `flow_input` is supplied.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_module_flow_or_procedure(
+    module_name: &str,
+    source: &str,
+    func_name: &str,
+    args: &[ScriptValue],
+    flow_input: Option<&ScriptValue>,
+    profile: CapabilityProfile,
+    host: &HostRegistry,
+    ctx: &ScriptContext,
+    budget: EvalBudget,
+) -> Result<FlowEvalOutcome, ScriptError> {
+    let pipeline = ScriptPipeline::from_source(module_name, source)
+        .verify(&ProjectConfig::default(), Int64Mode::Number)?
+        .authorize(profile)?;
+    let mut eval = Evaluator::new(host, ctx, budget);
+    let env = eval.load_module(&pipeline)?;
+    let callee = env
+        .get(func_name)
+        .ok_or_else(|| ScriptError::UndefinedSymbol {
+            name: func_name.to_owned(),
+        })?;
+    let val_args: Vec<Val> = args.iter().map(Val::from_script_value).collect();
+    let raw_res = if matches!(callee, Val::Closure(_)) {
+        eval.apply_value(&callee, &val_args)?
+    } else {
+        callee
+    };
+
+    // Unwrap `Val::Flow` (or `Ok(Val::Flow)`).
+    let flow_opt = match &raw_res {
+        Val::Flow(f) => Some(Arc::clone(f)),
+        Val::Tag { name, payload } if name.as_ref() == "Ok" => match payload.first() {
+            Some(Val::Flow(f)) => Some(Arc::clone(f)),
+            _ => None,
+        },
+        _ => None,
+    };
+
+    if let Some(flow) = flow_opt {
+        let mermaid = flow.to_mermaid().ok();
+        if let Some(inp) = flow_input {
+            let inp_val = Val::from_script_value(inp);
+            let run_val = crate::flow::call_flow(&mut eval, "run", &[Val::Flow(flow), inp_val])?;
+            return Ok(FlowEvalOutcome {
+                value: run_val.to_script_value()?,
+                mode: "flow_run",
+                mermaid,
+                steps_consumed: eval.steps,
+                approx_bytes_allocated: eval.bytes_allocated,
+            });
+        }
+        return Ok(FlowEvalOutcome {
+            value: raw_res.to_script_value()?,
+            mode: "flow_dag",
+            mermaid,
+            steps_consumed: eval.steps,
+            approx_bytes_allocated: eval.bytes_allocated,
+        });
+    }
+
+    Ok(FlowEvalOutcome {
+        value: raw_res.to_script_value()?,
+        mode: "procedure",
+        mermaid: None,
+        steps_consumed: eval.steps,
+        approx_bytes_allocated: eval.bytes_allocated,
+    })
 }
 
 /// Convenience helper: parses, verifies, authorizes, and calls a single function in a Roc module.

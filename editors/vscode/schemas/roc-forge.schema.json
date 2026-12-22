@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "roc-forge.toml",
+  "type": "object",
+  "properties": {
+    "emit": {
+      "type": "object",
+      "properties": {
+        "target": { "type": "string", "enum": ["js", "ts", "rs"] },
+        "int64": { "type": "string", "enum": ["number", "bigint"] },
+        "dts": { "type": "boolean" },
+        "sourcemap": { "type": "boolean" }
+      }
+    },
+    "component": { "type": "object" },
+    "extern": { "type": "object" },
+    "extensions": { "type": "object" }
+  }
+}

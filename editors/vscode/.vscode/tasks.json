@@ -1,0 +1,15 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "roc-forge-vscode: build",
+      "type": "shell",
+      "command": "cargo build --manifest-path ../../Cargo.toml -p roc-forge-cli && node scripts/build.mjs",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    }
+  ]
+}

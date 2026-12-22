@@ -18,9 +18,14 @@ roc-forge-script = { path = "../roc-forge-script" }
 roc-forge-eval = { path = "../roc-forge-eval" }
 roc-forge-datafusion = { path = "../roc-forge-datafusion" }
 roc-forge-wasm = { path = "../roc-forge-wasm" }
+roc-forge-serve = { path = "../roc-forge-serve" }
+roc-forge-lsp = { path = "../roc-forge-lsp" }
 roc-cli-std = { path = "../roc-cli-std", features = ["http", "script-host"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+axum = { version = "0.8", features = ["ws"] }
+tonic = "0.14"
 
 [lints]
 workspace = true

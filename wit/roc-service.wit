@@ -1,0 +1,94 @@
+package roc-forge:service@0.4.0;
+
+/// Canonical WIT contract for sandboxed, capability-secured pure-Roc microservices
+/// running inside `roc-forge-serve` (single-slice pod mode or multi-slice WASM host mode).
+///
+/// Zero ambient authority: every database query, key-value mutation, PubSub broadcast,
+/// Arrow stream, and outbound HTTP/REST/GraphQL/gRPC/Flight call passes through an
+/// explicit, manifest-scoped capability resource.
+
+interface service-caps {
+    /// Schema-scoped SQL capability handle.
+    resource db-cap {
+        query: func(sql: string, params-json: string) -> result<string, string>;
+    }
+
+    /// Namespace-prefixed key-value state capability (`State.get!`, `State.put!`, `State.delete!`).
+    resource state-cap {
+        get: func(key: string) -> option<string>;
+        put: func(key: string, value-json: string) -> result<_, string>;
+        delete: func(key: string) -> bool;
+    }
+
+    /// Topic-scoped PubSub capability driving live SSE, WebSocket, and gRPC server streams.
+    resource pubsub-cap {
+        publish: func(topic: string, payload-json: string) -> result<u64, string>;
+    }
+
+    /// Zero-copy Apache Arrow batch handle capability (buffers stay in host native memory).
+    resource arrow-cap {
+        store-batch: func(schema-json: string, rows-json: string) -> result<u64, string>;
+        to-records: func(batch-handle: u64) -> result<string, string>;
+    }
+
+    /// SSRF-allowlisted async outbound service-to-service client capability
+    /// (HTTP, REST, GraphQL, gRPC/ConnectRPC, and Arrow Flight) with concurrent fan-out.
+    resource outbound-cap {
+        /// Execute a single capability-verified outbound call.
+        call-one: func(call-spec-json: string) -> result<string, string>;
+        /// Execute a record or list of outbound calls CONCURRENTLY on the host Tokio runtime
+        /// (`mode`: `"all"`, `"race"`, or `"settled"`) in a single WASM boundary crossing.
+        call-batch: func(mode: string, calls-json: string) -> result<string, string>;
+    }
+}
+
+/// Complete multi-protocol pure-Roc service world.
+world hosted-service {
+    import service-caps;
+
+    /// Returns JSON-encoded `ServiceSpec` (routes, sse, websockets, grpc, flight).
+    export service-spec: func() -> result<string, string>;
+
+    /// Executes an HTTP / HTML-fragment / REST route handler.
+    export handle-http: func(
+        handler: string,
+        req-json: string,
+        identity-json: string,
+    ) -> result<string, string>;
+
+    /// Executes a Server-Sent Events lifecycle event (`OnConnect`, `OnTopic`, `OnTick`).
+    export handle-sse: func(
+        handler: string,
+        event-json: string,
+        identity-json: string,
+    ) -> result<string, string>;
+
+    /// Executes WebSocket `on_connect` returning `{ state, emit }`.
+    export handle-ws-connect: func(
+        handler: string,
+        req-json: string,
+        identity-json: string,
+    ) -> result<string, string>;
+
+    /// Advances a per-connection WebSocket Elmish state machine.
+    export handle-ws-message: func(
+        handler: string,
+        event-json: string,
+        state-json: string,
+        identity-json: string,
+    ) -> result<string, string>;
+
+    /// Executes a gRPC / ConnectRPC method handler.
+    export handle-grpc: func(
+        handler: string,
+        method: string,
+        payload-json: string,
+        identity-json: string,
+    ) -> result<string, string>;
+
+    /// Executes an Apache Arrow Flight control/data operation.
+    export handle-flight: func(
+        op-json: string,
+        identity-json: string,
+    ) -> result<string, string>;
+}

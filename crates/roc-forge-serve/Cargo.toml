@@ -1,0 +1,38 @@
+[package]
+name = "roc-forge-serve"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Safe (#![forbid(unsafe_code)]) concurrent multi-protocol microservice host for pure-Roc services (HTTP, HTML/DataStar SSE, WebSockets, gRPC/ConnectRPC, Arrow Flight, and async outbound fan-out across Eval, WASM, and Native Rust engines)"
+
+[dependencies]
+arrow-array = "58"
+arrow-flight = { version = "58", features = ["flight-sql"] }
+arrow-ipc = "58"
+arrow-schema = "58"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+roc-forge-codegen = { path = "../roc-forge-codegen" }
+roc-forge-eval = { path = "../roc-forge-eval" }
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-script = { path = "../roc-forge-script" }
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+roc-forge-types = { path = "../roc-forge-types" }
+roc-forge-wasm = { path = "../roc-forge-wasm" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.44", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tonic = "0.14"
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+
+[lints]
+workspace = true

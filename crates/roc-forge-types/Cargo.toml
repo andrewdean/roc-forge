@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+roc-forge-catalog = { path = "../roc-forge-catalog" }
 roc-forge-syntax = { path = "../roc-forge-syntax" }
 roc-forge-hir = { path = "../roc-forge-hir" }
 

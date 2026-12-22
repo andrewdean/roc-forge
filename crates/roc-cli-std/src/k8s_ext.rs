@@ -39,6 +39,7 @@ impl ScriptExtension for K8sExtension {
             ("pod_exec", "Execute a command inside a running Pod container"),
             ("watch_events", "Watch Kubernetes API events up to max_events / timeout_ms"),
             ("diff_manifest", "Compute dry-run Server-Side Apply diff for a YAML manifest"),
+            ("render_kustomize", "Render a Kustomize directory offline via `kubectl kustomize`"),
         ];
         ExtensionMeta {
             name: "k8s".to_owned(),
@@ -227,6 +228,27 @@ impl ScriptExtension for K8sExtension {
                 k8s::diff_manifest(ctx_name, yaml_text)
                     .map(|diffs| ScriptValue::list(diffs.into_iter().map(diff_to_sv).collect())),
             ))
+        });
+
+        reg.register("K8s", "render_kustomize", |_ctx, args| {
+            let dir = arg_str(args, 0);
+            let out = std::process::Command::new("kubectl")
+                .args(["kustomize", &dir])
+                .output()
+                .map_err(|e| format!("failed to run `kubectl kustomize`: {e}"))
+                .and_then(|o| {
+                    if o.status.success() {
+                        Ok(ScriptValue::str(
+                            String::from_utf8_lossy(&o.stdout).into_owned(),
+                        ))
+                    } else {
+                        Err(format!(
+                            "`kubectl kustomize {dir}` failed: {}",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        ))
+                    }
+                });
+            Ok(res_to_sv(out))
         });
 
         Ok(())
@@ -434,7 +456,7 @@ audit = |yaml| {
         let mut host = HostRegistry::empty();
         let meta = host.install_extension(&K8sExtension).expect("install k8s");
         assert_eq!(meta.name, "k8s");
-        assert_eq!(meta.functions.len(), 16);
+        assert_eq!(meta.functions.len(), 17);
 
         let out = eval_module_function(
             "K8sAudit",

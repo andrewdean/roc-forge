@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aggregate;
+pub mod calendar_udtf;
 pub mod scalar;
 pub mod sql_runner;
 pub mod table;
@@ -87,6 +88,11 @@ pub(crate) fn emit_udf_batch_probe(
 }
 
 pub use aggregate::{MonoidLawReport, RocMonoidalUdaf};
+pub use calendar_udtf::{
+    CALENDAR_SQL_FUNCTION_NAMES, CalendarOverridesUdtf, CalendarTableMode, MAX_CALENDAR_SPAN_DAYS,
+    SecurityHaltsUdtf, TradingCalendarUdtf, VersionedCalendarRegistry, epoch_days_to_simple_date,
+    register_calendar_functions, simple_date_to_epoch_days,
+};
 pub use scalar::RocScalarUdf;
 pub use sql_runner::{
     ModelDagExecutionReport, SqlExecutionOutput, apply_and_register_bitemporal_writes,

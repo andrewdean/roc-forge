@@ -1,0 +1,17 @@
+[package]
+name = "roc-forge-lsp-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "wasm32-unknown-unknown LSP WebWorker and zero-IPC Webview SQL/Lineage engine for roc-forge-vscode"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+roc-forge-lsp-core = { path = "../roc-forge-lsp-core" }
+serde_json = "1"
+
+[lints]
+workspace = true

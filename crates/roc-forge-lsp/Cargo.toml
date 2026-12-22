@@ -1,0 +1,31 @@
+[package]
+name = "roc-forge-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native Rust LSP server (`roc-forge lsp --stdio`) with live DataFusion 56 UDF/SQL execution, Direct-WASM parity testing, and Flow runner"
+
+[dependencies]
+arrow-array = "60"
+arrow-flight = { version = "58", features = ["flight-sql"] }
+arrow-json = "60"
+arrow-json-58 = { package = "arrow-json", version = "58" }
+arrow-schema = "60"
+datafusion = { version = "56", default-features = false, features = ["sql", "nested_expressions", "unicode_expressions", "parquet"] }
+futures-util = "0.3"
+roc-forge-datafusion = { path = "../roc-forge-datafusion" }
+roc-forge-eval = { path = "../roc-forge-eval" }
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-lsp-core = { path = "../roc-forge-lsp-core" }
+roc-forge-script = { path = "../roc-forge-script" }
+roc-forge-sql = { path = "../roc-forge-sql" }
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+roc-forge-wasm = { path = "../roc-forge-wasm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tonic = "0.14"
+
+[lints]
+workspace = true

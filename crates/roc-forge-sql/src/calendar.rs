@@ -487,9 +487,9 @@ impl CalendarExpr {
             }
             return Ok(Self::IntersectionAllOpen { calendars: parts });
         }
-        if lower.contains('+') {
+        if lower.contains('+') || lower.contains('|') {
             let parts = lower
-                .split('+')
+                .split(['+', '|'])
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .map(Self::parse)
@@ -1105,6 +1105,13 @@ impl CalendarRegistry {
         Ok(())
     }
 
+    /// Removes a manual override by `override_id`, returning `true` if one was removed.
+    pub fn remove_override(&mut self, override_id: &str) -> bool {
+        let before = self.overrides.len();
+        self.overrides.retain(|existing| existing.override_id != override_id);
+        self.overrides.len() != before
+    }
+
     /// Adds a validated fine-grained security trading halt.
     pub fn add_security_halt(&mut self, halt: SecurityHalt) -> Result<(), SqlError> {
         let start = SimpleDate::parse(&halt.start_date)?;
@@ -1123,6 +1130,13 @@ impl CalendarRegistry {
         self.security_halts.retain(|existing| existing.halt_id != halt.halt_id);
         self.security_halts.push(halt);
         Ok(())
+    }
+
+    /// Removes a security trading halt by `halt_id`, returning `true` if one was removed.
+    pub fn remove_security_halt(&mut self, halt_id: &str) -> bool {
+        let before = self.security_halts.len();
+        self.security_halts.retain(|existing| existing.halt_id != halt_id);
+        self.security_halts.len() != before
     }
 
     /// Resolves the exact day status for ONE named calendar (`"nyse"`, `"lse"`, `"tse"`, etc.),

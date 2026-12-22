@@ -383,7 +383,9 @@ export class RocElement extends BaseHTMLElement {
     let nextModel;
     let cmds;
     try {
-      [nextModel, cmds] = this.rocConfig.update(this.#model, msg);
+      const updated = this.rocConfig.update(this.#model, msg);
+      if (updated === undefined) return;
+      [nextModel, cmds] = updated;
     } catch (err) {
       this.#handleError("update", err);
       return;
@@ -726,17 +728,36 @@ export class RocElement extends BaseHTMLElement {
         }
         if (typeof window !== "undefined") {
           const fn = (ev) => {
-            const detail = ev.detail;
+            const raw = ev.detail !== undefined ? ev.detail : ev.data;
             const payload =
-              typeof detail === "string"
-                ? detail
-                : detail === undefined
+              typeof raw === "string"
+                ? raw
+                : raw === undefined
                   ? ""
-                  : JSON.stringify(detail);
+                  : JSON.stringify(raw);
             this.dispatch({ tag: "WindowEvent", val: [id, payload] });
           };
           window.addEventListener(name, fn);
           this.#winEventSubs.set(id, { name, fn });
+        }
+      } else if (sub.tag === "VscodeMessage") {
+        const id = sub.val?.id ?? "vscode";
+        const key = `__vscode__${id}`;
+        activeWinEvents.add(key);
+        if (this.#winEventSubs.has(key)) continue;
+        if (typeof window !== "undefined") {
+          const fn = (ev) => {
+            const raw = ev.data;
+            const payload =
+              typeof raw === "string"
+                ? raw
+                : raw === undefined
+                  ? ""
+                  : JSON.stringify(raw);
+            this.dispatch({ tag: "VscodeMessage", val: [id, payload] });
+          };
+          window.addEventListener("message", fn);
+          this.#winEventSubs.set(key, { name: "message", fn });
         }
       }
     }
@@ -831,9 +852,34 @@ export class RocElement extends BaseHTMLElement {
           this.dispatch(msg);
         }, Number(ms));
         this.#delayTimers.add(timer);
+      } else if (cmd.tag === "PostVscodeMessage") {
+        const api = getVsCodeApi();
+        if (api) {
+          let payload = cmd.val;
+          try { payload = JSON.parse(cmd.val); } catch { /* pass string as-is */ }
+          api.postMessage(payload);
+        }
+      } else if (cmd.tag === "SaveVscodeState") {
+        const api = getVsCodeApi();
+        if (api && typeof api.setState === "function") {
+          let state = cmd.val;
+          try { state = JSON.parse(cmd.val); } catch { /* pass string as-is */ }
+          api.setState(state);
+        }
       }
     }
   }
+}
+
+function getVsCodeApi() {
+  if (typeof globalThis === "undefined") return null;
+  if (globalThis.__rocVscodeApi !== undefined) return globalThis.__rocVscodeApi;
+  if (typeof globalThis.acquireVsCodeApi === "function") {
+    globalThis.__rocVscodeApi = globalThis.acquireVsCodeApi();
+  } else {
+    globalThis.__rocVscodeApi = null;
+  }
+  return globalThis.__rocVscodeApi;
 }
 
 function resolveWsUrl(url) {

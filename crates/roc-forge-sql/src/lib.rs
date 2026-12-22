@@ -13,6 +13,7 @@ pub mod maintenance;
 pub mod model;
 pub mod orchestrate;
 pub mod patterns;
+pub mod projection;
 pub mod rel;
 pub mod rights;
 pub mod temporal;
@@ -68,6 +69,11 @@ pub use orchestrate::{
     ExpectedArrivalSpec, LateCarryForwardReconcile, LateDataPolicy, ModelUnitTestSpec,
     OobCompensationStrategy, PartitionKey, PartitionMapping, PartitionScheme, RestatementPolicy,
     StreamPipelineSpec, StreamWindowSpec, TriggerSpec, ValidatedAssetGraph, validate_asset_graph,
+};
+pub use projection::{
+    AccelerationPolicy, BloomFilterColumnSpec, ClusteringStrategy, CoverageSpec, HedgeDelay,
+    ParquetLayoutSpec, ParquetProjectionSpec, ProjectionId, ProjectionSecuritySpec,
+    RaceWinnerCriterion, ReadThroughSpec, RollingWindowSpec, SidecarIndexSpec, WindowCompleteness,
 };
 pub use rel::{RelAgg, RelAsOfJoin, RelBinOp, RelExpr, RelOrder, RelPlan, RelSource};
 pub use rights::{

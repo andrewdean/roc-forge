@@ -1,0 +1,89 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Roc (roc-forge)",
+  "scopeName": "source.roc",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#embedded-sql" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#builtin-modules" },
+    { "include": "#effectful-ident" },
+    { "include": "#mutable-var" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.documentation.roc", "match": "##.*$" },
+        { "name": "comment.line.number-sign.roc", "match": "#.*$" }
+      ]
+    },
+    "embedded-sql": {
+      "begin": "\\b(Sql\\.(?:query|raw)|Model\\.define)\\s*\\(\\s*\"\"\"",
+      "beginCaptures": { "1": { "name": "support.function.sql.roc" } },
+      "end": "\"\"\"",
+      "name": "meta.embedded.block.sql.roc",
+      "patterns": [
+        { "name": "variable.parameter.sql.roc", "match": ":[A-Za-z_][A-Za-z0-9_]*" },
+        { "name": "entity.name.type.sql.ref.roc", "match": "\\b(?:ref|src|step)\\.[A-Za-z0-9_.]+" },
+        { "name": "keyword.other.DML.sql", "match": "(?i)\\b(SELECT|FROM|WHERE|GROUP BY|ORDER BY|HAVING|JOIN|LEFT|RIGHT|INNER|OUTER|ON|WITH|AS|UNION|ALL|QUALIFY|OVER|PARTITION BY|WINDOW|DISTINCT|LIMIT|CASE|WHEN|THEN|ELSE|END|AND|OR|NOT|IN|IS|NULL)\\b" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.roc",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [{ "include": "#interpolation" }]
+        },
+        {
+          "name": "string.quoted.double.roc",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.roc", "match": "\\\\." },
+            { "include": "#interpolation" }
+          ]
+        }
+      ]
+    },
+    "interpolation": {
+      "name": "meta.embedded.line.roc",
+      "begin": "\\$\\{",
+      "end": "\\}",
+      "patterns": [{ "include": "$self" }]
+    },
+    "keywords": {
+      "name": "keyword.control.roc",
+      "match": "\\b(app|platform|module|import|exposing|as|if|else|match|when|is|expect|for|in|while|var|break|return|where|implements|and|or)\\b"
+    },
+    "builtin-modules": {
+      "name": "support.class.builtin.roc",
+      "match": "\\b(Sql|Rel|Model|Temporal|Maintenance|Flow|Scd|Kimball|Cdc|DataVault|Medallion|Incremental|Semantic|DqSql|DqMode|Asset|Calendar|Connect|ContractVerify|Stream|Trigger|Partition|LatePolicy|Html|Attr|Ui|Datastar|Flight|Grpc|Ws|Sse|Response|Str|List|Dict|Set|Result|Try|Json|Math|Regex|Num|I64|U64|U8|F64|Bool|Js|Data|Pg|Kafka|Valkey|K8s|Aws|Cedar|Sqlite)\\b"
+    },
+    "effectful-ident": {
+      "name": "entity.name.function.effectful.roc",
+      "match": "\\b[a-z_][A-Za-z0-9_]*!"
+    },
+    "mutable-var": {
+      "name": "variable.other.mutable.roc",
+      "match": "\\$[a-z_][A-Za-z0-9_]*"
+    },
+    "types": {
+      "name": "entity.name.type.roc",
+      "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+    },
+    "numbers": {
+      "name": "constant.numeric.roc",
+      "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9]+)?(?:\\.(?:U8|U16|U32|U64|I8|I16|I32|I64|F32|F64|Dec))?\\b"
+    },
+    "operators": {
+      "name": "keyword.operator.roc",
+      "match": "(\\||\\|>|->|=>|::|:=|\\?|\\.\\.|==|!=|<=|>=)"
+    }
+  }
+}

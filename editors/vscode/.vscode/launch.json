@@ -1,0 +1,18 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run roc-forge-vscode (Extension Development Host)",
+      "type": "extensionHost",
+      "request": "launch",
+      "preLaunchTask": "roc-forge-vscode: build",
+      "args": [
+        "--extensionDevelopmentPath=${workspaceFolder}",
+        "${workspaceFolder}/../../../dxp-dq"
+      ],
+      "env": {
+        "ROC_FORGE_BIN": "${workspaceFolder}/../../target/debug/roc-forge"
+      }
+    }
+  ]
+}

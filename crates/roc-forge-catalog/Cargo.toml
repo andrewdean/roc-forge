@@ -1,0 +1,14 @@
+[package]
+name = "roc-forge-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Unified typed catalog of roc-forge built-in modules, SQL/Flow/Pattern/HTML DSL signatures, and extension signature parsing (wasm32-clean)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

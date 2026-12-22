@@ -12,6 +12,7 @@ default = []
 stdio-server = []
 
 [dependencies]
+roc-forge-catalog = { path = "../roc-forge-catalog" }
 roc-forge-hir = { path = "../roc-forge-hir" }
 roc-forge-syntax = { path = "../roc-forge-syntax" }
 roc-forge-types = { path = "../roc-forge-types" }

@@ -42,8 +42,12 @@ pub mod env;
 pub mod flight_ext;
 pub mod fs;
 pub mod hash;
+#[cfg(feature = "script-host")]
+pub mod helm_ext;
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "script-host")]
+pub mod iac_ext;
 pub mod json_doc;
 #[cfg(feature = "k8s")]
 pub mod k8s;
@@ -60,6 +64,8 @@ pub mod nix_ext;
 pub mod nix_pkg;
 #[cfg(feature = "script-host")]
 pub mod nu_ext;
+#[cfg(feature = "script-host")]
+pub mod oci_ext;
 pub mod par;
 pub mod path;
 #[cfg(all(feature = "script-host", feature = "http"))]

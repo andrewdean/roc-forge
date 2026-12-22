@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/roc-forge-syntax",
     "crates/roc-forge-hir",
+    "crates/roc-forge-catalog",
     "crates/roc-forge-types",
     "crates/roc-forge-codegen",
     "crates/roc-forge-bindgen",
@@ -11,6 +12,10 @@ members = [
     "crates/roc-forge-wasm",
     "crates/roc-forge-sql",
     "crates/roc-forge-datafusion",
+    "crates/roc-forge-serve",
+    "crates/roc-forge-lsp-core",
+    "crates/roc-forge-lsp",
+    "crates/roc-forge-lsp-wasm",
     "crates/roc-cli-std",
     "crates/roc-forge-cli",
 ]

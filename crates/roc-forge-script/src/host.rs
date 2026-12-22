@@ -159,6 +159,17 @@ impl HostRegistry {
         self
     }
 
+    /// Returns deduplicated module names registered in this host registry.
+    pub fn module_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .functions
+            .keys()
+            .map(|(m, _)| m.as_str())
+            .collect();
+        names.dedup();
+        names
+    }
+
     /// Returns true if `(module, function)` is registered.
     pub fn contains(&self, module: &str, function: &str) -> bool {
         let normalized = function.trim_end_matches('!');

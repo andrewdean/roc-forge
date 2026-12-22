@@ -226,6 +226,21 @@ name = "roc-forge-ext-flight"
 path = "src/bin/roc_forge_ext_flight.rs"
 required-features = ["script-host", "flight"]
 
+[[bin]]
+name = "roc-forge-ext-oci"
+path = "src/bin/roc_forge_ext_oci.rs"
+required-features = ["script-host"]
+
+[[bin]]
+name = "roc-forge-ext-helm"
+path = "src/bin/roc_forge_ext_helm.rs"
+required-features = ["script-host"]
+
+[[bin]]
+name = "roc-forge-ext-iac"
+path = "src/bin/roc_forge_ext_iac.rs"
+required-features = ["script-host"]
+
 [dev-dependencies]
 criterion = "0.7"
 

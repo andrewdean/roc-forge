@@ -15,6 +15,7 @@
 pub mod direct_emitter;
 pub mod engine;
 pub mod rust_wasip2;
+pub mod service_wasm;
 
 pub use direct_emitter::compile_direct_wasm;
 pub use engine::{
@@ -25,12 +26,21 @@ pub use rust_wasip2::{
     ExportedFnSpec, RustParamKind, RustReturnKind, WasmArtifact, WasmCompileMode,
     compile_rust_wasip2,
 };
+pub use service_wasm::{
+    CompiledServiceWasm, SERVICE_BUNDLE_SECTION, ServiceSourceBundle, WasmServiceRequest,
+    WasmServiceStep, append_wasm_custom_section, compile_service_wasm_component,
+    decode_script_value_wire, encode_script_value_wire, extract_wasm_custom_section,
+    read_service_bundle_from_wasm,
+};
 
 use roc_forge_hir::ProjectConfig;
 use roc_forge_script::{Authorized, ScriptError, ScriptPipeline};
 
 /// Canonical `roc-forge:script@0.2.0` WIT interface specification embedded at compile time.
 pub const WIT_CONTRACT: &str = include_str!("../../../wit/roc-script.wit");
+
+/// Canonical `roc-forge:service@0.4.0` WIT interface specification embedded at compile time.
+pub const SERVICE_WIT_CONTRACT: &str = include_str!("../../../wit/roc-service.wit");
 
 /// Compiles an authorized Roc 0.1.0 module using the requested [`WasmCompileMode`].
 pub fn compile_wasm(

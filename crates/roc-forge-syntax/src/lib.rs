@@ -5,8 +5,11 @@ pub mod span;
 pub mod token;
 
 pub use ast::ModuleFile;
-pub use parser::{parse_expr_str, parse_module};
-pub use span::{BytePos, Span, Spanned, SyntaxError};
+pub use parser::{
+    DocComment, LossyParseResult, extract_doc_comments, parse_expr_str, parse_module,
+    parse_module_lossy,
+};
+pub use span::{BytePos, LineIndex, LspPosition, LspRange, Span, Spanned, SyntaxError};
 
 #[cfg(test)]
 mod tests {
@@ -117,5 +120,25 @@ FROM trades
 "#;
         let file = parse_module(src).expect("should parse new Roc 0.1.0 syntax");
         assert_eq!(file.items.len(), 1);
+    }
+
+    #[test]
+    fn lossy_parser_recovers_after_syntax_error_and_extracts_doc_comments_and_utf16_positions() {
+        let src = "## Adds two numbers.\nadd = |a, b| a + b\n\nbad = ???\n\n## Multiplies emoji 🎉 length.\nmul = |x, y| x * y\n";
+        let res = parse_module_lossy(src);
+        assert!(!res.errors.is_empty(), "should capture syntax error on bad line");
+        assert!(
+            res.module.items.len() >= 2,
+            "should recover valid declarations around bad line, got {}",
+            res.module.items.len()
+        );
+        assert_eq!(res.doc_comments.len(), 2);
+        assert!(res.doc_comments[0].text.contains("Adds two numbers."));
+
+        // Emoji 🎉 takes 4 UTF-8 bytes and 2 UTF-16 code units.
+        let emoji_line = src.find("length").expect("marker");
+        let pos = res.line_index.position(src, BytePos(u32::try_from(emoji_line).expect("u32")));
+        let roundtrip = res.line_index.byte_pos(src, pos);
+        assert_eq!(roundtrip.0 as usize, emoji_line);
     }
 }

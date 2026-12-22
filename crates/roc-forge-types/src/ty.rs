@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use roc_forge_syntax::ast::{NominalKind, TypeExpr};
 use roc_forge_syntax::token::NumSuffix;
 
@@ -57,6 +59,10 @@ impl PrimTy {
     pub const fn is_int(self) -> bool {
         !matches!(self, Self::F32 | Self::F64 | Self::Dec)
     }
+
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64 | Self::Dec)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +77,7 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     Record(Vec<(String, Ty)>),
     TagUnion(Vec<(String, Vec<Ty>)>),
+    OpenTagUnion(Vec<(String, Vec<Ty>)>),
     Try {
         ok: Box<Ty>,
         err: Box<Ty>,
@@ -104,16 +111,22 @@ impl Ty {
             TypeExpr::Tuple(elems) => Self::Tuple(
                 elems.iter().map(|e| Self::from_ast(&e.node)).collect(),
             ),
-            TypeExpr::TagUnion { tags, .. } => Self::TagUnion(
-                tags.iter()
+            TypeExpr::TagUnion { tags, open } => {
+                let parsed: Vec<(String, Vec<Ty>)> = tags
+                    .iter()
                     .map(|t| {
                         (
                             t.name.clone(),
                             t.payload.iter().map(|p| Self::from_ast(&p.node)).collect(),
                         )
                     })
-                    .collect(),
-            ),
+                    .collect();
+                if *open {
+                    Self::OpenTagUnion(parsed)
+                } else {
+                    Self::TagUnion(parsed)
+                }
+            }
             TypeExpr::Function { params, ret } => Self::Fn {
                 params: params.iter().map(|p| Self::from_ast(&p.node)).collect(),
                 ret: Box::new(Self::from_ast(&ret.node)),
@@ -138,7 +151,7 @@ impl Ty {
                                 .map_or(Self::Unknown, |a| Self::from_ast(&a.node));
                             return Self::List(Box::new(elem));
                         }
-                        "Try" => {
+                        "Try" | "Result" => {
                             let ok = args
                                 .first()
                                 .map_or(Self::Unknown, |a| Self::from_ast(&a.node));
@@ -187,6 +200,69 @@ impl Ty {
             _ => MethodDomain::Unknown,
         }
     }
+
+    /// Substitute bound type variables (e.g. phantom/generic parameters `proto -> Http`).
+    #[must_use]
+    pub fn substitute(&self, subst: &BTreeMap<String, Self>) -> Self {
+        if subst.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::TypeVar(v) => subst.get(v).cloned().unwrap_or_else(|| self.clone()),
+            Self::List(inner) => Self::List(Box::new(inner.substitute(subst))),
+            Self::Tuple(elems) => Self::Tuple(elems.iter().map(|e| e.substitute(subst)).collect()),
+            Self::Record(fields) => Self::Record(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.substitute(subst)))
+                    .collect(),
+            ),
+            Self::TagUnion(tags) => Self::TagUnion(
+                tags.iter()
+                    .map(|(name, payload)| {
+                        (
+                            name.clone(),
+                            payload.iter().map(|p| p.substitute(subst)).collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+            Self::OpenTagUnion(tags) => Self::OpenTagUnion(
+                tags.iter()
+                    .map(|(name, payload)| {
+                        (
+                            name.clone(),
+                            payload.iter().map(|p| p.substitute(subst)).collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+            Self::Try { ok, err } => Self::Try {
+                ok: Box::new(ok.substitute(subst)),
+                err: Box::new(err.substitute(subst)),
+            },
+            Self::Named {
+                qualifier,
+                name,
+                args,
+            } => Self::Named {
+                qualifier: qualifier.clone(),
+                name: name.clone(),
+                args: args.iter().map(|a| a.substitute(subst)).collect(),
+            },
+            Self::Fn { params, ret } => Self::Fn {
+                params: params.iter().map(|p| p.substitute(subst)).collect(),
+                ret: Box::new(ret.substitute(subst)),
+            },
+            Self::Prim(_)
+            | Self::Str
+            | Self::Bool
+            | Self::Unit
+            | Self::Bytes
+            | Self::JsBigInt
+            | Self::Unknown => self.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +279,132 @@ pub enum MethodDomain {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NominalInfo {
     pub name: String,
+    pub type_params: Vec<String>,
     pub kind: NominalKind,
     pub backing: Ty,
     pub is_module_namespace: bool,
+    pub defining_module: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasInfo {
+    pub type_params: Vec<String>,
+    pub target: Ty,
+}
+
+impl std::fmt::Display for PrimTy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::U8 => "U8",
+            Self::U16 => "U16",
+            Self::U32 => "U32",
+            Self::U64 => "U64",
+            Self::I8 => "I8",
+            Self::I16 => "I16",
+            Self::I32 => "I32",
+            Self::I64 => "I64",
+            Self::F32 => "F32",
+            Self::F64 => "F64",
+            Self::Dec => "Dec",
+        };
+        f.write_str(name)
+    }
+}
+
+impl std::fmt::Display for Ty {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Prim(p) => write!(f, "{p}"),
+            Self::Str => f.write_str("Str"),
+            Self::Bool => f.write_str("Bool"),
+            Self::Unit => f.write_str("{}"),
+            Self::Bytes => f.write_str("List(U8)"),
+            Self::JsBigInt => f.write_str("JsBigInt"),
+            Self::List(inner) => write!(f, "List({inner})"),
+            Self::Tuple(elems) => {
+                f.write_str("(")?;
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{el}")?;
+                }
+                f.write_str(")")
+            }
+            Self::Record(fields) => {
+                f.write_str("{ ")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{k} : {v}")?;
+                }
+                f.write_str(" }")
+            }
+            Self::TagUnion(tags) | Self::OpenTagUnion(tags) => {
+                let is_open = matches!(self, Self::OpenTagUnion(_));
+                f.write_str("[")?;
+                for (i, (name, payload)) in tags.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(name)?;
+                    if !payload.is_empty() {
+                        f.write_str("(")?;
+                        for (j, p) in payload.iter().enumerate() {
+                            if j > 0 {
+                                f.write_str(", ")?;
+                            }
+                            write!(f, "{p}")?;
+                        }
+                        f.write_str(")")?;
+                    }
+                }
+                if is_open {
+                    if !tags.is_empty() {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str("..")?;
+                }
+                f.write_str("]")
+            }
+            Self::Try { ok, err } => write!(f, "Try({ok}, {err})"),
+            Self::Named {
+                qualifier,
+                name,
+                args,
+            } => {
+                for q in qualifier {
+                    write!(f, "{q}.")?;
+                }
+                f.write_str(name)?;
+                if !args.is_empty() {
+                    f.write_str("(")?;
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{arg}")?;
+                    }
+                    f.write_str(")")?;
+                }
+                Ok(())
+            }
+            Self::Fn { params, ret } => {
+                if params.is_empty() {
+                    write!(f, "{{}} -> {ret}")
+                } else {
+                    for (i, p) in params.iter().enumerate() {
+                        if i > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{p}")?;
+                    }
+                    write!(f, " -> {ret}")
+                }
+            }
+            Self::TypeVar(v) => f.write_str(v),
+            Self::Unknown => f.write_str("_"),
+        }
+    }
 }

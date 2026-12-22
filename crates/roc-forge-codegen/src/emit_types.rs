@@ -50,7 +50,7 @@ pub fn format_ty(ty: &Ty, int64_mode: Int64Mode, imported: &BTreeSet<String>) ->
                 format!("{{ {} }}", parts.join("; "))
             }
         }
-        Ty::TagUnion(variants) => {
+        Ty::TagUnion(variants) | Ty::OpenTagUnion(variants) => {
             if variants.is_empty() {
                 "never".into()
             } else {

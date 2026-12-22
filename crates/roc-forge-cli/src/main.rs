@@ -2,6 +2,7 @@ mod cli_host;
 mod extension_host;
 mod scaffold;
 mod script_cli;
+mod service_cli;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -226,6 +227,10 @@ enum CliCommand {
         exec_cmd: Option<String>,
         notify_url: Option<String>,
     },
+    Serve(service_cli::ServeArgs),
+    Proto(service_cli::ProtoArgs),
+    BuildService(service_cli::BuildServiceArgs),
+    Lsp,
 }
 
 #[derive(Debug)]
@@ -338,6 +343,10 @@ USAGE:
   roc-forge repl    [--ext <name,...>] [--no-ext] [--config <roc-forge.toml>]
   roc-forge ext     list | info <name> | enable [--local] <name...> | disable [--local] <name...> | init <name> [dir] [--force] | build [dir] [--features <csv>] [--bin <name>] | install [dir] [--features <csv>] [--bin <name>]
   roc-forge bindgen <file.ts|.d.ts> [--module <Name>] [--from <specifier>] [--out <dir>]
+  roc-forge serve   <Service.roc|Service.wasm> [--port 3050] [--flight-port 50051] [--engine eval|wasm] [--watch] [--outbound <file.json>]
+  roc-forge proto   <Service.roc> [--package pkg.v1] [--service Name] [--methods M1,M2] [--out file.proto]
+  roc-forge build-service <Service.roc> --target <wasm|rs> [--out <path>] [--release]
+  roc-forge lsp     [--stdio]
 ";
 
 fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
@@ -346,6 +355,24 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     };
     if matches!(sub, "-h" | "--help" | "help") {
         return Ok(CliCommand::Help);
+    }
+    if sub == "serve" {
+        return service_cli::parse_serve_args(args)
+            .map(CliCommand::Serve)
+            .map_err(CliError::Usage);
+    }
+    if sub == "proto" {
+        return service_cli::parse_proto_args(args)
+            .map(CliCommand::Proto)
+            .map_err(CliError::Usage);
+    }
+    if sub == "build-service" {
+        return service_cli::parse_build_service_args(args)
+            .map(CliCommand::BuildService)
+            .map_err(CliError::Usage);
+    }
+    if sub == "lsp" {
+        return Ok(CliCommand::Lsp);
     }
 
     let mut input: Option<PathBuf> = None;
@@ -1163,6 +1190,15 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
         CliCommand::Help => {
             print!("{USAGE}");
             Ok(())
+        }
+        CliCommand::Serve(args) => service_cli::run_serve(args).map_err(CliError::Usage),
+        CliCommand::Proto(args) => service_cli::run_proto(args).map_err(CliError::Usage),
+        CliCommand::BuildService(args) => {
+            service_cli::run_build_service(args).map_err(CliError::Usage)
+        }
+        CliCommand::Lsp => {
+            let mut server = roc_forge_lsp::LspServer::new().map_err(CliError::Io)?;
+            server.run_stdio().map_err(CliError::Io)
         }
         CliCommand::Init { dir, mode, force } => {
             let project_name = dir

@@ -345,6 +345,60 @@ impl Val {
                 type_name: Arc::clone(type_name),
                 inner: Box::new(inner.to_script_value()?),
             }),
+            Self::Flow(flow) => {
+                let mut rec = BTreeMap::new();
+                rec.insert(Arc::from("kind"), ScriptValue::str("Flow"));
+                rec.insert(Arc::from("name"), ScriptValue::str(flow.name.as_str()));
+                rec.insert(
+                    Arc::from("node_count"),
+                    ScriptValue::U64(u64::try_from(flow.nodes.len()).unwrap_or(0)),
+                );
+                let nodes: Vec<ScriptValue> = flow
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        let mut nr = BTreeMap::new();
+                        nr.insert(Arc::from("id"), ScriptValue::str(n.id.as_str()));
+                        nr.insert(
+                            Arc::from("deps"),
+                            ScriptValue::list(
+                                n.deps
+                                    .iter()
+                                    .map(|d| ScriptValue::str(d.as_str()))
+                                    .collect(),
+                            ),
+                        );
+                        nr.insert(
+                            Arc::from("has_compensator"),
+                            ScriptValue::Bool(n.compensator.is_some()),
+                        );
+                        ScriptValue::record(nr)
+                    })
+                    .collect();
+                rec.insert(Arc::from("nodes"), ScriptValue::list(nodes));
+                if let Ok(valid) = flow.validate() {
+                    rec.insert(
+                        Arc::from("dag_sha256"),
+                        ScriptValue::str(valid.dag_sha256.as_str()),
+                    );
+                    let waves: Vec<ScriptValue> = valid
+                        .waves
+                        .iter()
+                        .map(|w| {
+                            ScriptValue::list(
+                                w.iter()
+                                    .map(|&idx| ScriptValue::str(flow.nodes[idx].id.as_str()))
+                                    .collect(),
+                            )
+                        })
+                        .collect();
+                    rec.insert(Arc::from("waves"), ScriptValue::list(waves));
+                }
+                if let Ok(mermaid) = flow.to_mermaid() {
+                    rec.insert(Arc::from("mermaid"), ScriptValue::str(mermaid.as_str()));
+                }
+                Ok(ScriptValue::record(rec))
+            }
             other => Err(ScriptError::TypeMismatch {
                 expected: "serializable ScriptValue".to_owned(),
                 found: other.type_name().to_owned(),

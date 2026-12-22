@@ -9,11 +9,13 @@ use crate::error::ScriptError;
 
 /// Pure standard library modules that never perform ambient I/O and are always permitted.
 pub const BUILTIN_PURE_MODULES: &[&str] = &[
-    "Asset", "Bool", "Calendar", "Cdc", "Connect", "ContractVerify", "DataVault", "Deps", "Dict",
-    "DqMode", "DqSql", "Expect", "F64", "Flow", "I64", "Incremental", "Intl", "Json", "Kimball",
-    "LatePolicy", "List", "Maintain", "Maintenance", "Math", "Medallion", "Model", "Num",
-    "Partition", "Regex", "Rel", "Result", "Rights", "Scd", "Semantic", "Set", "Sql", "Str",
-    "Stream", "Temporal", "Trigger", "Try", "U64", "U8", "Unstructured",
+    "Asset", "Attr", "Bool", "Calendar", "Call", "Cdc", "Connect", "ContractVerify", "Datastar",
+    "DataVault", "Deps", "Dict", "DqMode", "DqSql", "Expect", "F64", "Flight", "Flow", "Grpc",
+    "Html", "I64", "Incremental", "Intl", "Json", "Kimball", "LatePolicy", "List", "Maintain",
+    "Maintenance", "Math", "Medallion", "Model", "Num", "Partition", "Projection", "Regex", "Rel",
+    "Response",
+    "Result", "Rights", "Scd", "Semantic", "Set", "Sql", "Sse", "Str", "Stream", "Temporal",
+    "Trigger", "Try", "U64", "U8", "Unstructured", "Ws",
 ];
 
 /// Governance classification tier for a Roc script.
@@ -30,6 +32,8 @@ pub enum ScriptTier {
     StoredProcedure,
     /// Local developer / operational CLI script (`roc-forge run` + `roc-cli-std`).
     CliOps,
+    /// Out-of-process pure-Roc concurrent microservice (`roc-forge-serve`).
+    Service,
 }
 
 /// Static capability allowlist enforced at script verification time (before execution!).
@@ -111,4 +115,19 @@ pub fn verify_module_capabilities(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_builtin_pure_module_is_in_roc_forge_catalog() {
+        for &module_name in BUILTIN_PURE_MODULES {
+            assert!(
+                roc_forge_catalog::lookup_module(module_name).is_some(),
+                "BUILTIN_PURE_MODULES entry `{module_name}` missing from roc_forge_catalog::BUILTIN_CATALOG"
+            );
+        }
+    }
 }

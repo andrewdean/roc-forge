@@ -82,12 +82,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
 name = "alloc-stdlib"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 2.0.4",
+]
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
 ]
 
 [[package]]
@@ -1364,11 +1379,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -1376,10 +1395,17 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_urlencoded",
+ "sha1 0.10.7",
  "sync_wrapper",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -1398,6 +1424,7 @@ dependencies = [
  "sync_wrapper",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -1575,9 +1602,20 @@ version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+ "brotli-decompressor 5.0.3",
+]
+
+[[package]]
+name = "brotli"
+version = "9.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
+ "brotli-decompressor 6.4.2",
 ]
 
 [[package]]
@@ -1586,8 +1624,18 @@ version = "5.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
 ]
 
 [[package]]
@@ -1623,7 +1671,7 @@ dependencies = [
  "indexmap 2.15.0",
  "itertools 0.14.0",
  "object_store 0.13.2",
- "parquet",
+ "parquet 58.4.2",
  "percent-encoding",
  "rand 0.9.5",
  "reqwest 0.13.5",
@@ -2582,7 +2630,7 @@ dependencies = [
  "datafusion-datasource-arrow 53.1.0",
  "datafusion-datasource-csv 53.1.0",
  "datafusion-datasource-json 53.1.0",
- "datafusion-datasource-parquet",
+ "datafusion-datasource-parquet 53.1.0",
  "datafusion-execution 53.1.0",
  "datafusion-expr 53.1.0",
  "datafusion-expr-common 53.1.0",
@@ -2606,7 +2654,7 @@ dependencies = [
  "log",
  "object_store 0.13.2",
  "parking_lot 0.12.5",
- "parquet",
+ "parquet 58.4.2",
  "rand 0.9.5",
  "regex",
  "sqlparser 0.61.0",
@@ -2635,6 +2683,7 @@ dependencies = [
  "datafusion-datasource-arrow 56.0.0",
  "datafusion-datasource-csv 56.0.0",
  "datafusion-datasource-json 56.0.0",
+ "datafusion-datasource-parquet 56.0.0",
  "datafusion-execution 56.0.0",
  "datafusion-expr 56.0.0",
  "datafusion-expr-common 56.0.0",
@@ -2657,6 +2706,7 @@ dependencies = [
  "log",
  "object_store 0.14.3",
  "parking_lot 0.13.0",
+ "parquet 60.2.0",
  "sqlparser 0.63.0",
  "tempfile",
  "tokio",
@@ -2778,7 +2828,7 @@ dependencies = [
  "libc",
  "log",
  "object_store 0.13.2",
- "parquet",
+ "parquet 58.4.2",
  "paste",
  "recursive",
  "sqlparser 0.61.0",
@@ -2805,6 +2855,7 @@ dependencies = [
  "log",
  "num-traits",
  "object_store 0.14.3",
+ "parquet 60.2.0",
  "sqlparser 0.63.0",
  "tokio",
  "uuid",
@@ -3066,7 +3117,39 @@ dependencies = [
  "log",
  "object_store 0.13.2",
  "parking_lot 0.12.5",
- "parquet",
+ "parquet 58.4.2",
+ "tokio",
+]
+
+[[package]]
+name = "datafusion-datasource-parquet"
+version = "56.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8529b066d6db51c6d9c86c7ffca5b5c7a259c4d3a01faf2b2706451396d8c4b9"
+dependencies = [
+ "arrow 60.2.0",
+ "arrow-schema 60.2.0",
+ "async-trait",
+ "bytes",
+ "datafusion-common 56.0.0",
+ "datafusion-common-runtime 56.0.0",
+ "datafusion-datasource 56.0.0",
+ "datafusion-execution 56.0.0",
+ "datafusion-expr 56.0.0",
+ "datafusion-functions 56.0.0",
+ "datafusion-functions-aggregate-common 56.0.0",
+ "datafusion-physical-expr 56.0.0",
+ "datafusion-physical-expr-adapter 56.0.0",
+ "datafusion-physical-expr-common 56.0.0",
+ "datafusion-physical-plan 56.0.0",
+ "datafusion-pruning 56.0.0",
+ "datafusion-session 56.0.0",
+ "futures",
+ "itertools 0.15.0",
+ "log",
+ "object_store 0.14.3",
+ "parking_lot 0.13.0",
+ "parquet 60.2.0",
  "tokio",
 ]
 
@@ -3767,7 +3850,7 @@ dependencies = [
  "datafusion-datasource-arrow 53.1.0",
  "datafusion-datasource-csv 53.1.0",
  "datafusion-datasource-json 53.1.0",
- "datafusion-datasource-parquet",
+ "datafusion-datasource-parquet 53.1.0",
  "datafusion-execution 53.1.0",
  "datafusion-expr 53.1.0",
  "datafusion-functions-table 53.1.0",
@@ -3968,7 +4051,7 @@ dependencies = [
  "num_cpus",
  "object_store 0.13.2",
  "parking_lot 0.12.5",
- "parquet",
+ "parquet 58.4.2",
  "percent-encoding",
  "percent-encoding-rfc3986",
  "pin-project-lite",
@@ -5004,7 +5087,7 @@ dependencies = [
  "murmur3",
  "once_cell",
  "ordered-float 4.6.0",
- "parquet",
+ "parquet 58.4.2",
  "rand 0.9.5",
  "reqwest 0.12.28",
  "roaring",
@@ -5057,7 +5140,7 @@ dependencies = [
  "datafusion 53.1.0",
  "futures",
  "iceberg",
- "parquet",
+ "parquet 58.4.2",
  "tokio",
  "uuid",
 ]
@@ -6564,7 +6647,7 @@ dependencies = [
  "arrow-schema 58.4.2",
  "arrow-select 58.4.2",
  "base64 0.22.1",
- "brotli",
+ "brotli 8.0.4",
  "bytes",
  "chrono",
  "flate2",
@@ -6585,6 +6668,40 @@ dependencies = [
  "tokio",
  "twox-hash",
  "zstd 0.13.6",
+]
+
+[[package]]
+name = "parquet"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6701f0dd63f5ee23a0f1f2865ff76825c301759d6ab649e3e5686cc32d066957"
+dependencies = [
+ "ahash",
+ "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-data 60.2.0",
+ "arrow-ipc 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "base64 0.23.1",
+ "brotli 9.1.6",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures",
+ "half",
+ "hashbrown 0.17.2",
+ "lz4_flex 0.14.2",
+ "num-bigint 0.5.1",
+ "num-integer",
+ "num-traits",
+ "object_store 0.14.3",
+ "seq-macro",
+ "simdutf8",
+ "snap",
+ "tokio",
+ "twox-hash",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -7649,7 +7766,7 @@ dependencies = [
  "kube",
  "nix 0.29.0",
  "object_store 0.13.2",
- "parquet",
+ "parquet 58.4.2",
  "rayon",
  "redis",
  "regex",
@@ -7677,21 +7794,34 @@ name = "roc-forge-bindgen"
 version = "0.7.0"
 
 [[package]]
+name = "roc-forge-catalog"
+version = "0.7.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "roc-forge-cli"
 version = "0.7.0"
 dependencies = [
+ "axum",
  "roc-cli-std",
  "roc-forge-bindgen",
  "roc-forge-codegen",
  "roc-forge-datafusion",
  "roc-forge-eval",
  "roc-forge-hir",
+ "roc-forge-lsp",
  "roc-forge-script",
+ "roc-forge-serve",
  "roc-forge-syntax",
  "roc-forge-types",
  "roc-forge-wasm",
  "serde_json",
  "tokio",
+ "tokio-stream",
+ "tonic",
 ]
 
 [[package]]
@@ -7743,14 +7873,93 @@ dependencies = [
 ]
 
 [[package]]
+name = "roc-forge-lsp"
+version = "0.7.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-flight",
+ "arrow-json 58.4.2",
+ "arrow-json 60.2.0",
+ "arrow-schema 60.2.0",
+ "datafusion 56.0.0",
+ "futures-util",
+ "roc-forge-datafusion",
+ "roc-forge-eval",
+ "roc-forge-hir",
+ "roc-forge-lsp-core",
+ "roc-forge-script",
+ "roc-forge-sql",
+ "roc-forge-syntax",
+ "roc-forge-wasm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
+name = "roc-forge-lsp-core"
+version = "0.7.0"
+dependencies = [
+ "roc-forge-catalog",
+ "roc-forge-eval",
+ "roc-forge-hir",
+ "roc-forge-script",
+ "roc-forge-sql",
+ "roc-forge-syntax",
+ "roc-forge-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "roc-forge-lsp-wasm"
+version = "0.7.0"
+dependencies = [
+ "roc-forge-lsp-core",
+ "serde_json",
+]
+
+[[package]]
 name = "roc-forge-script"
 version = "0.7.0"
 dependencies = [
+ "roc-forge-catalog",
  "roc-forge-hir",
  "roc-forge-syntax",
  "roc-forge-types",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "roc-forge-serve"
+version = "0.7.0"
+dependencies = [
+ "arrow-array 58.4.2",
+ "arrow-flight",
+ "arrow-ipc 58.4.2",
+ "arrow-schema 58.4.2",
+ "async-trait",
+ "axum",
+ "bytes",
+ "futures-util",
+ "http",
+ "reqwest 0.12.28",
+ "roc-forge-codegen",
+ "roc-forge-eval",
+ "roc-forge-hir",
+ "roc-forge-script",
+ "roc-forge-syntax",
+ "roc-forge-types",
+ "roc-forge-wasm",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite 0.29.0",
+ "tonic",
 ]
 
 [[package]]
@@ -7772,6 +7981,7 @@ version = "0.7.0"
 name = "roc-forge-types"
 version = "0.7.0"
 dependencies = [
+ "roc-forge-catalog",
  "roc-forge-hir",
  "roc-forge-syntax",
 ]
@@ -8189,6 +8399,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

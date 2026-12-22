@@ -1,0 +1,21 @@
+[package]
+name = "roc-forge-lsp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Transport-agnostic, wasm32-clean LSP analysis engine for roc-forge (Roc core, UDFs, SQL DSL, Models, Flows, and HTML DSL)"
+
+[dependencies]
+roc-forge-catalog = { path = "../roc-forge-catalog" }
+roc-forge-eval = { path = "../roc-forge-eval" }
+roc-forge-hir = { path = "../roc-forge-hir" }
+roc-forge-script = { path = "../roc-forge-script" }
+roc-forge-sql = { path = "../roc-forge-sql" }
+roc-forge-syntax = { path = "../roc-forge-syntax" }
+roc-forge-types = { path = "../roc-forge-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

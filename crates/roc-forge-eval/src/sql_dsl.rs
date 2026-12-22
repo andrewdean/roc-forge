@@ -7,12 +7,15 @@ use std::sync::{Arc, OnceLock};
 
 use roc_forge_script::{ScriptError, ScriptValue};
 use roc_forge_sql::{
-    BitemporalRow, BitemporalSchema, BitemporalSlice, CloneEngine, DagSelectionOptions,
-    ExecutionPolicy, Ident, IncomingBitemporalAssertion, IncrementalStrategy, MaintenanceEngine,
-    Materialization, ModelDef, ModelId, ModelSelector, ParamName, RelAgg, RelBinOp, RelExpr,
-    RelOrder, RelPlan, SeedDef, SourceFreshnessSpec, SqlCheckSeverity, SqlCheckSpec,
-    SqlCompileContext, SqlDialect, SqlMockFixture, SqlParam, SqlQuerySpec, SqlUnitTestOutcome,
-    SqlUnitTestSpec, SystemTimeSpec, ValidTimeSpec, ValidatedModelDag, analyze_column_impact,
+    AccelerationPolicy, BitemporalRow, BitemporalSchema, BitemporalSlice, BloomFilterColumnSpec,
+    CloneEngine, ClusteringStrategy, CoverageSpec, DagSelectionOptions, ExecutionPolicy,
+    HedgeDelay, Ident, IncomingBitemporalAssertion, IncrementalStrategy, MaintenanceEngine,
+    Materialization, ModelDef, ModelId, ModelSelector, ParamName, ParquetLayoutSpec,
+    ParquetProjectionSpec, ProjectionId, ProjectionSecuritySpec, RaceWinnerCriterion,
+    ReadThroughSpec, RelAgg, RelBinOp, RelExpr, RelOrder, RelPlan, RollingWindowSpec, SeedDef,
+    SidecarIndexSpec, SourceFreshnessSpec, SqlCheckSeverity, SqlCheckSpec, SqlCompileContext,
+    SqlDialect, SqlMockFixture, SqlParam, SqlQuerySpec, SqlUnitTestOutcome, SqlUnitTestSpec,
+    SystemTimeSpec, ValidTimeSpec, ValidatedModelDag, WindowCompleteness, analyze_column_impact,
     apply_bitemporal_writes, compile_audit_log_sql, compile_bitemporal_invariants_sql,
     compile_diff_belief_sql, compile_diff_valid_sql, compile_env_clone_ddl, compile_fused_dq_sql,
     compile_gdpr_purge_plan, compile_seed_model, compile_source_freshness_sql, compile_sql_query,
@@ -668,6 +671,17 @@ pub fn call_model(func: &str, args: &[Val]) -> Result<Val, ScriptError> {
                         wap_enabled: true,
                     }
                 }
+                "parquet_projection" => {
+                    let proj_val = cfg.get("projection").ok_or_else(|| {
+                        err_host("materialization `parquet_projection` requires a `projection` spec")
+                    })?;
+                    let spec: ParquetProjectionSpec =
+                        serde_json::from_value(val_to_json(proj_val)?).map_err(|e| {
+                            err_host(format!("invalid ParquetProjectionSpec: {e}"))
+                        })?;
+                    spec.validate().map_err(|e| err_host(e.to_string()))?;
+                    Materialization::ParquetProjection(Box::new(spec))
+                }
                 other => {
                     return Err(err_host(format!("unsupported materialization `{other}`")));
                 }
@@ -1227,6 +1241,248 @@ pub fn call_dq_sql(func: &str, args: &[Val]) -> Result<Val, ScriptError> {
     }
 }
 
+/// Pure-Roc `Projection.*` DSL for declaring offloaded Parquet Materialized Views.
+pub fn call_projection(func: &str, args: &[Val]) -> Result<Val, ScriptError> {
+    match func {
+        "rolling_window" => {
+            check_arity("Projection.rolling_window", args, 2)?;
+            let time_column =
+                Ident::parse(args[0].as_str("time_column")?).map_err(|e| err_host(e.to_string()))?;
+            let lookback_days =
+                u32::try_from(args[1].as_i64("lookback_days")?).map_err(|_| {
+                    err_host("Projection.rolling_window lookback_days must be a positive integer")
+                })?;
+            let w = RollingWindowSpec {
+                time_column,
+                lookback_days,
+                max_staleness_secs: 300,
+                completeness: WindowCompleteness::ClosedDaysPlusIntradayWatermark,
+            };
+            Ok(json_to_val(
+                &serde_json::to_value(&w).map_err(|e| err_host(e.to_string()))?,
+            ))
+        }
+        "bloom" => {
+            check_arity("Projection.bloom", args, 3)?;
+            let column =
+                Ident::parse(args[0].as_str("column")?).map_err(|e| err_host(e.to_string()))?;
+            let fpp_bps = u16::try_from(args[1].as_i64("fpp_bps")?)
+                .map_err(|_| err_host("Projection.bloom fpp_bps must fit in u16"))?;
+            let ndv = u64::try_from(args[2].as_i64("ndv")?)
+                .map_err(|_| err_host("Projection.bloom ndv must be non-negative"))?;
+            let bf = BloomFilterColumnSpec {
+                column,
+                fpp_bps,
+                ndv,
+            };
+            Ok(json_to_val(
+                &serde_json::to_value(&bf).map_err(|e| err_host(e.to_string()))?,
+            ))
+        }
+        "layout" => {
+            check_arity("Projection.layout", args, 1)?;
+            let rec = as_rec(&args[0], "Projection.layout")?;
+            let sort_keys = rec
+                .get("sort_keys")
+                .map(|v| parse_ident_list(v, "sort_keys"))
+                .transpose()?
+                .unwrap_or_default();
+            let row_group_rows = rec
+                .get("row_group_rows")
+                .map(|v| {
+                    u32::try_from(v.as_i64("row_group_rows")?)
+                        .map_err(|_| err_host("row_group_rows must be positive u32"))
+                })
+                .transpose()?
+                .unwrap_or(32_768);
+            let page_index = rec
+                .get("page_index")
+                .and_then(|v| v.as_bool("page_index").ok())
+                .unwrap_or(true);
+            let bloom_filters = rec
+                .get("bloom_filters")
+                .map(|v| {
+                    serde_json::from_value::<Vec<BloomFilterColumnSpec>>(val_to_json(v)?)
+                        .map_err(|e| err_host(format!("invalid bloom_filters: {e}")))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let clustering = match rec.get("hilbert_columns") {
+                Some(v) => ClusteringStrategy::Hilbert {
+                    columns: parse_ident_list(v, "hilbert_columns")?,
+                },
+                None => ClusteringStrategy::Lexicographic,
+            };
+            let sidecar_point_index = match rec.get("sidecar_key_columns") {
+                Some(v) => SidecarIndexSpec::MmapSidecarSst {
+                    key_columns: parse_ident_list(v, "sidecar_key_columns")?,
+                },
+                None => SidecarIndexSpec::None,
+            };
+            let layout = ParquetLayoutSpec {
+                sort_keys,
+                clustering,
+                row_group_rows,
+                page_index,
+                bloom_filters,
+                sidecar_point_index,
+            };
+            Ok(json_to_val(
+                &serde_json::to_value(&layout).map_err(|e| err_host(e.to_string()))?,
+            ))
+        }
+        "jittered_ms" => {
+            check_arity("Projection.jittered_ms", args, 2)?;
+            let min_ms = u64::try_from(args[0].as_i64("min_ms")?)
+                .map_err(|_| err_host("min_ms must be non-negative"))?;
+            let max_ms = u64::try_from(args[1].as_i64("max_ms")?)
+                .map_err(|_| err_host("max_ms must be non-negative"))?;
+            let d = HedgeDelay::JitteredRange { min_ms, max_ms };
+            Ok(json_to_val(
+                &serde_json::to_value(&d).map_err(|e| err_host(e.to_string()))?,
+            ))
+        }
+        "race_both" => {
+            check_arity("Projection.race_both", args, 2)?;
+            let hedge_delay: HedgeDelay = serde_json::from_value(val_to_json(&args[0])?)
+                .map_err(|e| err_host(format!("invalid HedgeDelay: {e}")))?;
+            let cancel_loser = args[1].as_bool("cancel_loser")?;
+            let policy = AccelerationPolicy::RaceBoth {
+                hedge_delay,
+                cancel_loser,
+                winner_criterion: RaceWinnerCriterion::FirstBatchReady,
+            };
+            Ok(json_to_val(
+                &serde_json::to_value(&policy).map_err(|e| err_host(e.to_string()))?,
+            ))
+        }
+        "cedar_enforced_shared" => {
+            check_arity("Projection.cedar_enforced_shared", args, 2)?;
+            let rls_columns = parse_ident_list(&args[0], "rls_columns")?;
+            let cls_masked_columns = parse_ident_list(&args[1], "cls_masked_columns")?;
+            let sec = ProjectionSecuritySpec::CedarEnforcedShared {
+                rls_columns,
+                cls_masked_columns,
+                require_verified_sync: true,
+            };
+            Ok(json_to_val(
+                &serde_json::to_value(&sec).map_err(|e| err_host(e.to_string()))?,
+            ))
+        }
+        "spec" => {
+            check_arity("Projection.spec", args, 1)?;
+            let rec = as_rec(&args[0], "Projection.spec")?;
+            let projection_id = ProjectionId::parse(
+                rec.get("id")
+                    .ok_or_else(|| err_host("Projection.spec requires `id`"))?
+                    .as_str("id")?,
+            )
+            .map_err(|e| err_host(e.to_string()))?;
+            let target_namespace = rec
+                .get("target")
+                .and_then(|v| v.as_str("target").ok())
+                .map_or_else(|| format!("dxp_projections.{projection_id}"), str::to_owned);
+            let origin_tables: Vec<String> = rec
+                .get("origin_tables")
+                .ok_or_else(|| err_host("Projection.spec requires `origin_tables`"))?
+                .as_list("origin_tables")?
+                .iter()
+                .map(|v| Ok(v.as_str("origin_table")?.to_owned()))
+                .collect::<Result<_, ScriptError>>()?;
+            let projected_columns = rec
+                .get("projected_columns")
+                .map(|v| parse_ident_list(v, "projected_columns"))
+                .transpose()?
+                .unwrap_or_default();
+            let rolling_window = rec
+                .get("rolling_window")
+                .map(|v| {
+                    serde_json::from_value::<RollingWindowSpec>(val_to_json(v)?)
+                        .map_err(|e| err_host(format!("invalid rolling_window: {e}")))
+                })
+                .transpose()?;
+            let static_predicates = rec
+                .get("static_predicates")
+                .map(|v| {
+                    v.as_list("static_predicates")?
+                        .iter()
+                        .map(|item| Ok(item.as_str("static_predicate")?.to_owned()))
+                        .collect::<Result<Vec<_>, ScriptError>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let physical_layout = rec
+                .get("layout")
+                .map(|v| {
+                    serde_json::from_value::<ParquetLayoutSpec>(val_to_json(v)?)
+                        .map_err(|e| err_host(format!("invalid layout: {e}")))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let acceleration = rec
+                .get("acceleration")
+                .map(|v| {
+                    serde_json::from_value::<AccelerationPolicy>(val_to_json(v)?)
+                        .map_err(|e| err_host(format!("invalid acceleration policy: {e}")))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let security = rec
+                .get("security")
+                .map(|v| {
+                    serde_json::from_value::<ProjectionSecuritySpec>(val_to_json(v)?)
+                        .map_err(|e| err_host(format!("invalid security spec: {e}")))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let read_through = rec
+                .get("read_through")
+                .map(|v| {
+                    serde_json::from_value::<ReadThroughSpec>(val_to_json(v)?)
+                        .map_err(|e| err_host(format!("invalid read_through spec: {e}")))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let allow_split_stitch = rec
+                .get("allow_split_stitch")
+                .and_then(|v| v.as_bool("allow_split_stitch").ok())
+                .unwrap_or(false);
+
+            let spec = ParquetProjectionSpec {
+                projection_id,
+                target_namespace,
+                coverage: CoverageSpec {
+                    origin_tables,
+                    projected_columns,
+                    rolling_window,
+                    static_predicates,
+                },
+                physical_layout,
+                acceleration,
+                security,
+                read_through,
+                allow_split_stitch,
+            };
+            spec.validate().map_err(|e| err_host(e.to_string()))?;
+            Ok(json_to_val(
+                &serde_json::to_value(&spec).map_err(|e| err_host(e.to_string()))?,
+            ))
+        }
+        "validate" => {
+            check_arity("Projection.validate", args, 1)?;
+            let spec: ParquetProjectionSpec = serde_json::from_value(val_to_json(&args[0])?)
+                .map_err(|e| err_host(format!("invalid ParquetProjectionSpec: {e}")))?;
+            match spec.validate() {
+                Ok(()) => Ok(Val::ok(Val::str(spec.projection_id.as_str()))),
+                Err(e) => Ok(Val::err(Val::str(e.to_string()))),
+            }
+        }
+        other => Err(ScriptError::UndefinedSymbol {
+            name: format!("Projection.{other}"),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use roc_forge_script::{CapabilityProfile, EvalBudget, HostRegistry, ScriptContext};
@@ -1303,5 +1559,55 @@ main! = |_args| {
         assert_eq!(out["has_cte"], true);
         assert_eq!(out["rel_ok"], true);
         assert_eq!(out["dq_ok"], true);
+    }
+
+    #[test]
+    fn roc_projection_dsl_builds_and_validates_parquet_projection_model() {
+        let src = r#"
+app [main!] { pf: platform "std" }
+
+main! = |_args| {
+    q = Sql.query("SELECT trade_id, as_of_date, symbol, desk, notional_usd FROM src.caspian.trading.trades_10m WHERE status = 'SETTLED'")
+    proj = Projection.spec({
+        id: "trades_rolling_1y",
+        origin_tables: ["caspian.trading.trades_10m"],
+        rolling_window: Projection.rolling_window("as_of_date", 365),
+        static_predicates: ["status = 'SETTLED'"],
+        layout: Projection.layout({
+            sort_keys: ["symbol", "as_of_date"],
+            row_group_rows: 32768,
+            page_index: True,
+            bloom_filters: [Projection.bloom("trade_id", 100, 10000000)],
+            sidecar_key_columns: ["trade_id"],
+        }),
+        acceleration: Projection.race_both(Projection.jittered_ms(25, 75), True),
+        security: Projection.cedar_enforced_shared(["desk"], []),
+    })
+    m = Model.define("trades_rolling_1y", {
+        query: q,
+        materialization: "parquet_projection",
+        projection: proj,
+    })
+    valid = Projection.validate(proj)
+    {
+        model_id: m.id,
+        valid_id: match valid { Ok(id) => id, Err(e) => e },
+    }
+}
+"#;
+        let out = run_script_main(
+            "projection_dsl_test",
+            src,
+            CapabilityProfile::Pure,
+            &HostRegistry::empty(),
+            &ScriptContext::default(),
+            EvalBudget::default(),
+            None,
+        )
+        .expect("run_script_main")
+        .value
+        .to_json();
+        assert_eq!(out["model_id"], "trades_rolling_1y");
+        assert_eq!(out["valid_id"], "trades_rolling_1y");
     }
 }

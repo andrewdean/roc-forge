@@ -1,6 +1,8 @@
 pub mod emit_component;
 pub mod emit_expr;
+pub mod emit_proto;
 pub mod emit_rust;
+pub mod emit_service_rust;
 pub mod emit_types;
 pub mod options;
 pub mod runtime;

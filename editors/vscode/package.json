@@ -1,0 +1,154 @@
+{
+  "name": "roc-forge-vscode",
+  "displayName": "Roc-Forge (LSP, DataFusion UDFs, SQL DSL & Flows)",
+  "description": "Language Server, DataFusion 56 SQL unit testing, UDF Eval/WASM workbench, SQL DAG/lineage explorer, and Flow runner for roc-forge (Coder Remote & desktop ready).",
+  "version": "0.7.0",
+  "publisher": "roc-forge",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.92.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "categories": [
+    "Programming Languages",
+    "Testing",
+    "Data Science"
+  ],
+  "main": "./src/extension.cjs",
+  "activationEvents": [
+    "onLanguage:roc",
+    "onView:rocForge.workspaceExplorer",
+    "workspaceContains:**/roc-forge.toml",
+    "workspaceContains:**/profiles.toml"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "roc",
+        "aliases": [
+          "Roc",
+          "roc-forge"
+        ],
+        "extensions": [
+          ".roc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "roc",
+        "scopeName": "source.roc",
+        "path": "./syntaxes/roc.tmLanguage.json"
+      }
+    ],
+    "jsonValidation": [
+      {
+        "fileMatch": "roc-forge.toml",
+        "url": "./schemas/roc-forge.schema.json"
+      },
+      {
+        "fileMatch": "profiles.toml",
+        "url": "./schemas/profiles.schema.json"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "roc-forge",
+          "title": "Roc-Forge",
+          "icon": "$(beaker)"
+        }
+      ]
+    },
+    "views": {
+      "roc-forge": [
+        {
+          "id": "rocForge.workspaceExplorer",
+          "name": "Models, UDFs & Flows"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "rocForge.runExpect",
+        "title": "Roc-Forge: Run Expect Tests in File"
+      },
+      {
+        "command": "rocForge.runSqlUnitTest",
+        "title": "Roc-Forge: Run SQL Unit Tests in DataFusion"
+      },
+      {
+        "command": "rocForge.openUdfWorkbench",
+        "title": "Roc-Forge: Open UDF Workbench (Eval vs DirectWASM)"
+      },
+      {
+        "command": "rocForge.previewSqlModel",
+        "title": "Roc-Forge: Open SQL DSL & Lineage Explorer"
+      },
+      {
+        "command": "rocForge.openFlowRunner",
+        "title": "Roc-Forge: Open Flow & Procedure Runner"
+      },
+      {
+        "command": "rocForge.selectProfile",
+        "title": "Roc-Forge: Select Active Environment Profile"
+      },
+      {
+        "command": "rocForge.restartLsp",
+        "title": "Roc-Forge: Restart Language Server"
+      },
+      {
+        "command": "rocForge.refreshExplorer",
+        "title": "Refresh Models, UDFs & Flows",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "rocForge.refreshExplorer",
+          "when": "view == rocForge.workspaceExplorer",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Roc-Forge",
+      "properties": {
+        "rocForge.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Explicit path to the `roc-forge` binary (defaults to $PATH inside the local/Coder workspace, then bundled binary, then WASM fallback)."
+        },
+        "rocForge.sqlDialect": {
+          "type": "string",
+          "enum": [
+            "datafusion",
+            "databricks",
+            "snowflake",
+            "postgresql"
+          ],
+          "default": "datafusion",
+          "description": "Default SQL dialect for embedded SQL preview & compilation."
+        },
+        "rocForge.activeProfile": {
+          "type": "string",
+          "default": "dev",
+          "description": "Active environment from profiles.toml (prod mutations always prompt for confirmation)."
+        },
+        "rocForge.enableWasmFallback": {
+          "type": "boolean",
+          "default": true,
+          "description": "Fall back to roc-forge-lsp-wasm when no native `roc-forge` binary is available."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/extension.test.mjs"
+  }
+}

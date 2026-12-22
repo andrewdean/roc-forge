@@ -54,8 +54,30 @@ depends = ["install", "install-extensions"]
 run = "roc-forge ext list"
 
 [tasks.check-wasm32]
-description = "Verify roc-forge-script and roc-forge-eval compile cleanly to wasm32-unknown-unknown (browser playground ready)"
-run = "cargo check --target wasm32-unknown-unknown -p roc-forge-script -p roc-forge-eval"
+description = "Verify roc-forge-script, roc-forge-eval, roc-forge-catalog, roc-forge-lsp-core, and roc-forge-lsp-wasm compile cleanly to wasm32-unknown-unknown"
+run = "cargo check --target wasm32-unknown-unknown -p roc-forge-catalog -p roc-forge-script -p roc-forge-eval -p roc-forge-lsp-core -p roc-forge-lsp-wasm"
+
+[tasks.vscode-build]
+description = "Compile roc-forge-vscode pure-Roc extension logic and Roc HTML DSL Webviews to JS"
+run = "node editors/vscode/scripts/build.mjs"
+
+[tasks.vscode-test]
+description = "Build and run roc-forge-vscode E2E tests (including live stdio JSON-RPC against native roc-forge lsp)"
+depends = ["vscode-build"]
+run = "node --test editors/vscode/test/extension.test.mjs"
+
+[tasks.vscode-dev]
+description = "Build roc-forge CLI + roc-forge-vscode and launch VS Code in Extension Development Host mode"
+run = """
+set -eu
+cargo build -p roc-forge-cli
+node editors/vscode/scripts/build.mjs
+WORKSPACE="${VSCODE_DEV_WORKSPACE:-../dxp-dq}"
+if [ ! -d "$WORKSPACE" ]; then WORKSPACE="."; fi
+ROC_FORGE_BIN="$PWD/target/debug/roc-forge" \
+  PATH="$PWD/target/debug:$PATH" \
+  code --new-window --extensionDevelopmentPath="$PWD/editors/vscode" "$WORKSPACE"
+"""
 
 [tasks.test-script]
 description = "Run dual-engine scripting tests (eval interpreter, WASI P2 Component Model, direct wasm-encoder)"

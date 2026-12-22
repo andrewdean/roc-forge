@@ -34,7 +34,12 @@ pub const PROBE_ORCH_WATCHDOG: u64 = 1 << 15;
 pub const PROBE_SQL_EXEC: u64 = 1 << 16;
 pub const PROBE_UDF_BATCH: u64 = 1 << 17;
 pub const PROBE_STREAM_WINDOW: u64 = 1 << 18;
-pub const PROBE_ALL: u64 = (1 << 19) - 1;
+pub const PROBE_PROJ_ROUTE: u64 = 1 << 19;
+pub const PROBE_PROJ_RACE: u64 = 1 << 20;
+pub const PROBE_PROJ_CACHE: u64 = 1 << 21;
+pub const PROBE_PROJ_MAT: u64 = 1 << 22;
+pub const PROBE_RESOURCE_PRESSURE: u64 = 1 << 23;
+pub const PROBE_ALL: u64 = (1 << 24) - 1;
 
 static SPAN_SEQ: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
