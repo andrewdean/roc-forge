@@ -559,6 +559,60 @@ pub fn call_gen(eval: &mut Evaluator<'_>, func: &str, args: &[Val]) -> Result<Va
                 decimals: parse_optional_decimals(args, 2, "Gen.lognormal decimals")?,
             })
         }
+        "gbm_price" => {
+            if !(3..=5).contains(&args.len()) {
+                return Err(err_host(
+                    "Gen",
+                    func,
+                    "expects (start_price, annual_drift, annual_vol [, dt_days [, decimals]])",
+                ));
+            }
+            let dt_days = args
+                .get(3)
+                .map(|v| v.as_f64("Gen.gbm_price dt_days"))
+                .transpose()?
+                .unwrap_or(1.0);
+            wrap(ValueGen::GbmPrice {
+                start_price: args[0].as_f64("Gen.gbm_price start_price")?,
+                annual_drift: args[1].as_f64("Gen.gbm_price annual_drift")?,
+                annual_vol: args[2].as_f64("Gen.gbm_price annual_vol")?,
+                dt_days,
+                decimals: parse_optional_decimals(args, 4, "Gen.gbm_price decimals")?,
+            })
+        }
+        "yield_curve" => {
+            if !(3..=6).contains(&args.len()) {
+                return Err(err_host(
+                    "Gen",
+                    func,
+                    "expects (tenor_col, short_rate, long_rate [, curvature [, spread_bps_vol [, decimals]]])",
+                ));
+            }
+            let tc_raw = args[0].as_str("Gen.yield_curve tenor_col")?.trim();
+            let tenor_col = if tc_raw.is_empty() {
+                None
+            } else {
+                Some(tc_raw.to_owned())
+            };
+            let curvature = args
+                .get(3)
+                .map(|v| v.as_f64("Gen.yield_curve curvature"))
+                .transpose()?
+                .unwrap_or(0.35);
+            let spread_bps_vol = args
+                .get(4)
+                .map(|v| v.as_f64("Gen.yield_curve spread_bps_vol"))
+                .transpose()?
+                .unwrap_or(12.0);
+            wrap(ValueGen::YieldCurve {
+                tenor_col,
+                short_rate: args[1].as_f64("Gen.yield_curve short_rate")?,
+                long_rate: args[2].as_f64("Gen.yield_curve long_rate")?,
+                curvature,
+                spread_bps_vol,
+                decimals: parse_optional_decimals(args, 5, "Gen.yield_curve decimals")?,
+            })
+        }
         "round" => {
             expect_arity("Gen.round", args, 2)?;
             let mut inner: ValueGen = decode_ir(&args[0], "value_gen", "Gen.round")?;
@@ -567,6 +621,8 @@ pub fn call_gen(eval: &mut Evaluator<'_>, func: &str, args: &[Val]) -> Result<Va
                 ValueGen::FloatRange { decimals, .. }
                 | ValueGen::Normal { decimals, .. }
                 | ValueGen::LogNormal { decimals, .. }
+                | ValueGen::GbmPrice { decimals, .. }
+                | ValueGen::YieldCurve { decimals, .. }
                 | ValueGen::Derived { decimals, .. } => *decimals = Some(dec),
                 _ => {}
             }

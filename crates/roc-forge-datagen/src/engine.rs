@@ -352,6 +352,73 @@ fn evaluate_value_gen(
             let v = round_opt(rng.next_lognormal(*mu, *sigma), *decimals);
             Ok(SynthValue::Float64(v))
         }
+        ValueGen::GbmPrice {
+            start_price,
+            annual_drift,
+            annual_vol,
+            dt_days,
+            decimals,
+        } => {
+            // Coordinate-addressed deterministic GBM path:
+            // W(t) is summed via hierarchical dyadic/chunked Gaussian increments keyed by (col_name, step)
+            // capped cleanly at 2520 trading days (~10y) per cycle for O(1) bounded evaluation.
+            let dt = (dt_days.max(0.01)) / 252.0;
+            let step_count = (row_index % 2520) + 1;
+            let path_key = combine_seed(ctx.master_seed, crate::prng::fnv1a_64(col_name.as_bytes()));
+            // Coarse-block (32-step) + fine-step sum for fast O(steps/32 + 32) exact Brownian increments!
+            let coarse_blocks = step_count / 32;
+            let fine_steps = step_count % 32;
+            let sqrt_block_dt = (32.0 * dt).sqrt();
+            let sqrt_dt = dt.sqrt();
+            let mut w_t = 0.0_f64;
+            for blk in 0..coarse_blocks {
+                let mut b_rng = CellRng::from_seed(combine_seed(path_key, blk.wrapping_add(0xB10C_0000)));
+                w_t += b_rng.next_normal(0.0, 1.0) * sqrt_block_dt;
+            }
+            for s in 0..fine_steps {
+                let step_id = coarse_blocks * 32 + s;
+                let mut s_rng = CellRng::from_seed(combine_seed(path_key, step_id.wrapping_add(0xF1AE_0000)));
+                w_t += s_rng.next_normal(0.0, 1.0) * sqrt_dt;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let t = (step_count as f64) * dt;
+            let exponent = (annual_drift - 0.5 * annual_vol * annual_vol) * t + annual_vol * w_t;
+            let price = (start_price.max(0.01) * exponent.exp()).max(0.01);
+            Ok(SynthValue::Float64(round_opt(price, *decimals)))
+        }
+        ValueGen::YieldCurve {
+            tenor_col,
+            short_rate,
+            long_rate,
+            curvature,
+            spread_bps_vol,
+            decimals,
+        } => {
+            let tenor_years = tenor_col
+                .as_deref()
+                .and_then(|c| row_values.get(c))
+                .and_then(|v| parse_tenor_years(&v.to_display_string()))
+                .unwrap_or_else(|| {
+                    const DEFAULT_TENORS: &[f64] = &[0.25, 0.5, 1.0, 2.0, 5.0, 7.0, 10.0, 20.0, 30.0];
+                    DEFAULT_TENORS[rng.next_usize(DEFAULT_TENORS.len())]
+                });
+            // Nelson-Siegel parametric yield curve: y(tau) = b0 + b1 * ((1-e^-x)/x) + b2 * ((1-e^-x)/x - e^-x)
+            let lambda = 0.65_f64;
+            let x = (lambda * tenor_years).max(1e-4);
+            let factor1 = (1.0 - (-x).exp()) / x;
+            let factor2 = factor1 - (-x).exp();
+            let b0 = *long_rate;
+            let b1 = short_rate - long_rate;
+            let b2 = *curvature;
+            let base_yield = b0 + b1 * factor1 + b2 * factor2;
+            let noise_pct = if *spread_bps_vol > 0.0 {
+                rng.next_normal(0.0, *spread_bps_vol) / 100.0
+            } else {
+                0.0
+            };
+            let y = (base_yield + noise_pct).max(0.0);
+            Ok(SynthValue::Float64(round_opt(y, *decimals)))
+        }
         ValueGen::Bool { true_prob } => Ok(SynthValue::Bool(rng.next_bool_prob(*true_prob))),
         ValueGen::UuidV4 => Ok(SynthValue::Str(rng.next_uuid_v4())),
         ValueGen::TimestampMs {
@@ -933,6 +1000,20 @@ fn apply_fault_overlay(
         };
     }
     val
+}
+
+fn parse_tenor_years(raw: &str) -> Option<f64> {
+    let up = raw.trim().to_ascii_uppercase();
+    if let Some(m) = up.strip_suffix('M') {
+        return m.trim().parse::<f64>().ok().map(|v| (v / 12.0).max(0.05));
+    }
+    if let Some(y) = up.strip_suffix('Y') {
+        return y.trim().parse::<f64>().ok().map(|v| v.max(0.05));
+    }
+    if let Some(w) = up.strip_suffix('W') {
+        return w.trim().parse::<f64>().ok().map(|v| (v / 52.0).max(0.01));
+    }
+    up.parse::<f64>().ok().map(|v| v.max(0.05))
 }
 
 fn round_opt(v: f64, decimals: Option<u32>) -> f64 {

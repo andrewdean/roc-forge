@@ -16,7 +16,13 @@ roc-forge-types = { path = "../roc-forge-types" }
 roc-forge-codegen = { path = "../roc-forge-codegen" }
 roc-forge-script = { path = "../roc-forge-script" }
 roc-forge-eval = { path = "../roc-forge-eval" }
+roc-forge-datagen = { path = "../roc-forge-datagen" }
 roc-forge-datafusion = { path = "../roc-forge-datafusion" }
+arrow-array = "60"
+arrow-csv = "60"
+arrow-schema = "60"
+datafusion = { version = "56", default-features = false, features = ["sql"] }
+parquet = { version = "60", features = ["arrow", "zstd"] }
 roc-forge-wasm = { path = "../roc-forge-wasm" }
 roc-forge-serve = { path = "../roc-forge-serve" }
 roc-forge-lsp = { path = "../roc-forge-lsp" }

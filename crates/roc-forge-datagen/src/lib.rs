@@ -20,6 +20,7 @@ pub mod engine;
 pub mod ir;
 pub mod pattern;
 pub mod prng;
+pub mod schema_synth;
 
 pub use corpora::{
     CorpusCatalogInfo, CorpusEntry, StaticCorpus, builtin_corpora, get_builtin_corpus,
@@ -43,6 +44,7 @@ pub use prng::{
     CellRng, VoseAliasTable, attempt_seed, combine_seed, fnv1a_64, mix64, named_seed, row_seed,
     table_seed,
 };
+pub use schema_synth::{SchemaColInput, parse_odcs_or_compact_schema, synthesize_roc_from_schema};
 
 /// Resolves a built-in named value generator type (used by `synth_values('<type>', rows, seed)`).
 #[must_use]
@@ -441,5 +443,77 @@ mod tests {
                 entry.fields["isin"]
             );
         }
+    }
+
+    #[test]
+    fn gbm_price_yield_curve_and_schema_synthesizer_work_deterministically() {
+        let mkt = TableGenSpec {
+            name: "market_sim".to_owned(),
+            description: "GBM price & Nelson-Siegel yield curve".to_owned(),
+            default_rows: 100,
+            default_seed: 2026,
+            spec_version: 1,
+            columns: vec![
+                ColumnGen {
+                    name: "tenor".to_owned(),
+                    generator: ValueGen::OneOf {
+                        values: vec!["2Y".to_owned(), "10Y".to_owned(), "30Y".to_owned()],
+                    },
+                    arrow_type_override: None,
+                },
+                ColumnGen {
+                    name: "price".to_owned(),
+                    generator: ValueGen::GbmPrice {
+                        start_price: 150.0,
+                        annual_drift: 0.08,
+                        annual_vol: 0.20,
+                        dt_days: 1.0,
+                        decimals: Some(2),
+                    },
+                    arrow_type_override: None,
+                },
+                ColumnGen {
+                    name: "yield_pct".to_owned(),
+                    generator: ValueGen::YieldCurve {
+                        tenor_col: Some("tenor".to_owned()),
+                        short_rate: 4.2,
+                        long_rate: 4.8,
+                        curvature: 0.3,
+                        spread_bps_vol: 10.0,
+                        decimals: Some(3),
+                    },
+                    arrow_type_override: None,
+                },
+            ],
+            roc_module: None,
+            roc_source: None,
+        };
+        mkt.validate().expect("valid market_sim");
+        let cals = CalendarRegistry::with_standard_markets();
+        let fk = BTreeMap::new();
+        let faults = FaultConfig::default();
+        let mut ctx = EvalContext::new(2026, &cals, &fk, &faults);
+        let mut hook = NoopRocHook;
+        let order = mkt.topological_column_order().unwrap();
+        let r0 = evaluate_row(&mkt, &order, 0, &mut ctx, &mut hook).unwrap();
+        let r1 = evaluate_row(&mkt, &order, 1, &mut ctx, &mut hook).unwrap();
+        let r0_again = evaluate_row(&mkt, &order, 0, &mut ctx, &mut hook).unwrap();
+        assert_eq!(r0, r0_again, "GBM & yield curve must be deterministic");
+        let p0 = r0[1].as_ref().unwrap().as_f64().unwrap();
+        let p1 = r1[1].as_ref().unwrap().as_f64().unwrap();
+        assert!(p0 > 50.0 && p0 < 400.0 && p1 > 50.0 && p1 < 400.0, "p0={p0}, p1={p1}");
+        let y0 = r0[2].as_ref().unwrap().as_f64().unwrap();
+        assert!(y0 > 2.0 && y0 < 8.0, "yield_pct={y0}");
+
+        // Schema -> Roc synthesizer
+        let (_, cols) = parse_odcs_or_compact_schema(
+            "trade_id:utf8,cusip:utf8,isin:utf8,state_code:utf8,zip_code:utf8,trade_date:date,settle_date:date,qty:i64,price:f64,notional:f64",
+        )
+        .unwrap();
+        let roc_src = synthesize_roc_from_schema("bond_blotter", "Bond blotter twin", 5000, 42, &cols);
+        assert!(roc_src.contains("Gen.cusip()"));
+        assert!(roc_src.contains("Gen.us_zip_for_state(\"state_code\")"));
+        assert!(roc_src.contains("Gen.add_trading_days(\"NYSE\", \"trade_date\", 1)"));
+        assert!(roc_src.contains("Gen.derived_mul(\"qty\", \"price\", 2)"));
     }
 }

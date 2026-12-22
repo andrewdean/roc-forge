@@ -3,6 +3,7 @@ mod extension_host;
 mod scaffold;
 mod script_cli;
 mod service_cli;
+mod synth_cli;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -177,6 +178,9 @@ enum CliCommand {
         config_path: Option<PathBuf>,
         ext_policy: ExtensionPolicy,
     },
+    Synth {
+        args: Vec<String>,
+    },
     ExtList {
         config_path: Option<PathBuf>,
     },
@@ -346,6 +350,7 @@ USAGE:
   roc-forge serve   <Service.roc|Service.wasm> [--port 3050] [--flight-port 50051] [--engine eval|wasm] [--watch] [--outbound <file.json>]
   roc-forge proto   <Service.roc> [--package pkg.v1] [--service Name] [--methods M1,M2] [--out file.proto]
   roc-forge build-service <Service.roc> --target <wasm|rs> [--out <path>] [--release]
+  roc-forge synth   corpora [name] | preview <file.roc> [--table=T] [--rows=N] [--seed=S] | export <file.roc> --out=<.parquet|.csv|.jsonl> | from-schema --cols=c:t,...
   roc-forge lsp     [--stdio]
 ";
 
@@ -373,6 +378,11 @@ fn parse_cli(args: &[String]) -> Result<CliCommand, CliError> {
     }
     if sub == "lsp" {
         return Ok(CliCommand::Lsp);
+    }
+    if sub == "synth" {
+        return Ok(CliCommand::Synth {
+            args: args[1..].to_vec(),
+        });
     }
 
     let mut input: Option<PathBuf> = None;
@@ -1648,6 +1658,7 @@ fn run(cmd: CliCommand) -> Result<(), CliError> {
             run_repl(&config, &ext_policy)?;
             Ok(())
         }
+        CliCommand::Synth { args } => synth_cli::run_synth_cli(&args).map_err(CliError::Io),
         CliCommand::ExtList { config_path } => {
             let config = load_config(Path::new("."), config_path.as_deref())?;
             run_ext_list(&config);

@@ -170,6 +170,24 @@ pub enum ValueGen {
     Normal { mean: f64, stddev: f64, decimals: Option<u32> },
     /// Log-normal distribution `exp(Normal(mu, sigma))`, optionally rounded.
     LogNormal { mu: f64, sigma: f64, decimals: Option<u32> },
+    /// Deterministic Geometric Brownian Motion (GBM) equity/FX price path:
+    /// `S_t = start_price * exp((annual_drift - 0.5*vol^2)*t + vol*W_t)`.
+    GbmPrice {
+        start_price: f64,
+        annual_drift: f64,
+        annual_vol: f64,
+        dt_days: f64,
+        decimals: Option<u32>,
+    },
+    /// Nelson-Siegel institutional interest-rate yield curve (%) conditioned on optional `tenor_col`.
+    YieldCurve {
+        tenor_col: Option<String>,
+        short_rate: f64,
+        long_rate: f64,
+        curvature: f64,
+        spread_bps_vol: f64,
+        decimals: Option<u32>,
+    },
     /// Bernoulli boolean with probability `true_prob`.
     Bool { true_prob: f64 },
     /// Deterministic RFC-4122 v4 UUID string.
@@ -288,9 +306,11 @@ impl ValueGen {
         match self {
             Self::Constant { arrow_type, .. } | Self::CustomRocFn { arrow_type, .. } => *arrow_type,
             Self::SeqInt { .. } | Self::IntRange { .. } => SynthArrowType::Int64,
-            Self::FloatRange { .. } | Self::Normal { .. } | Self::LogNormal { .. } => {
-                SynthArrowType::Float64
-            }
+            Self::FloatRange { .. }
+            | Self::Normal { .. }
+            | Self::LogNormal { .. }
+            | Self::GbmPrice { .. }
+            | Self::YieldCurve { .. } => SynthArrowType::Float64,
             Self::Bool { .. } => SynthArrowType::Boolean,
             Self::TimestampMs { .. } => SynthArrowType::TimestampMs,
             Self::DateRange { .. }
@@ -361,6 +381,9 @@ impl ValueGen {
     pub fn referenced_columns(&self, out: &mut Vec<String>) {
         match self {
             Self::AddTradingDays { date_col, .. } => out.push(date_col.clone()),
+            Self::YieldCurve {
+                tenor_col: Some(c), ..
+            } => out.push(c.clone()),
             Self::CorpusField {
                 filter_col: Some(c),
                 ..

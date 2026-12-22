@@ -204,9 +204,8 @@ mod tests {
             ScriptValue::str("hello, roc")
         );
 
-        // Without auto-import, calling an un-imported module fails semantic resolution.
-        let mut plain_repl =
-            ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Unrestricted);
+        // Without auto-import under Pure profile, calling an un-imported host module fails cleanly.
+        let mut plain_repl = ReplSession::new(EvalBudget::cli_default(), CapabilityProfile::Pure);
         assert!(plain_repl.eval_line("Demo.greet!(\"roc\")", &host, &ctx).is_err());
     }
 }

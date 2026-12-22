@@ -7727,7 +7727,7 @@ dependencies = [
 
 [[package]]
 name = "roc-cli-std"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "arrow-array 58.4.2",
  "arrow-cast 58.4.2",
@@ -7791,11 +7791,11 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-bindgen"
-version = "0.7.0"
+version = "0.8.1"
 
 [[package]]
 name = "roc-forge-catalog"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -7803,13 +7803,19 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-cli"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-csv 60.2.0",
+ "arrow-schema 60.2.0",
  "axum",
+ "datafusion 56.0.0",
+ "parquet 60.2.0",
  "roc-cli-std",
  "roc-forge-bindgen",
  "roc-forge-codegen",
  "roc-forge-datafusion",
+ "roc-forge-datagen",
  "roc-forge-eval",
  "roc-forge-hir",
  "roc-forge-lsp",
@@ -7826,7 +7832,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-codegen"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "roc-forge-hir",
  "roc-forge-syntax",
@@ -7835,7 +7841,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-datafusion"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "arrow-array 60.2.0",
  "arrow-buffer 60.2.0",
@@ -7857,7 +7863,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-datagen"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "regex",
  "roc-forge-sql",
@@ -7868,7 +7874,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-eval"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "regex",
  "roc-forge-datagen",
@@ -7883,14 +7889,14 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-hir"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "roc-forge-syntax",
 ]
 
 [[package]]
 name = "roc-forge-lsp"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "arrow-array 60.2.0",
  "arrow-flight",
@@ -7915,7 +7921,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-lsp-core"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "roc-forge-catalog",
  "roc-forge-eval",
@@ -7930,7 +7936,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-lsp-wasm"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "roc-forge-lsp-core",
  "serde_json",
@@ -7938,7 +7944,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-script"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "roc-forge-catalog",
  "roc-forge-hir",
@@ -7950,7 +7956,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-serve"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "arrow-array 58.4.2",
  "arrow-flight",
@@ -7980,7 +7986,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-sql"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "roc-forge-script",
  "serde",
@@ -7991,11 +7997,11 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-syntax"
-version = "0.7.0"
+version = "0.8.1"
 
 [[package]]
 name = "roc-forge-types"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "roc-forge-catalog",
  "roc-forge-hir",
@@ -8004,7 +8010,7 @@ dependencies = [
 
 [[package]]
 name = "roc-forge-wasm"
-version = "0.7.0"
+version = "0.8.1"
 dependencies = [
  "roc-forge-codegen",
  "roc-forge-eval",
